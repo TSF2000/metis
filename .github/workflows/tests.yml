@@ -1,0 +1,30 @@
+name: Offline tests
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check Python syntax
+        run: python -m compileall -q .
+      - name: Check FEN and time budgets
+        run: python -m unittest -v test_match.MatchTests.test_setup test_policies test_history test_scoring.GradeTests test_book.BookTests.test_margin test_book.BookTests.test_choice test_book.BookTests.test_partial_iteration
+      - name: Check queue, pairing and calibration
+        run: python -m unittest discover -s distributed -v
+      - name: Build offline worker
+        run: python -B distributed/build_node.py
+      - name: Check archive integrity
+        run: python -m zipfile -t distributed/ChessNode.zip

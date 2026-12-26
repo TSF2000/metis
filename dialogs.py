@@ -69,9 +69,13 @@ class Settings(Dialog):
         super().__init__(parent, "高级设置", finish)
         self.profile = MODES[game.mode]
         self.threads, self.memory = [tk.StringVar(self, str(n)) for n in game.limits]
-        self.ponder = tk.BooleanVar(self, bool(game.ponder_seconds))
-        self.limit = tk.StringVar(self, str(max(0, game.ponder_seconds or 30)))
-        self.pace = tk.StringVar(self, "quick" if game.quick else "fixed" if game.seconds else "normal")
+        self.ponder = tk.BooleanVar(self, bool(game.ponder_preference))
+        self.limit = tk.StringVar(self, str(max(0, game.ponder_preference or 30)))
+        self.dynamic = tk.BooleanVar(self, game.dynamic)
+        self.pace = tk.StringVar(self, "clock" if game.clock else "quick" if game.quick
+                                 else "fixed" if game.seconds else "normal")
+        self.base = tk.StringVar(self, str(game.clock.base // 1000 if game.clock else 300))
+        self.inc = tk.StringVar(self, str(game.clock.inc // 1000 if game.clock else 2))
         self.seconds = tk.StringVar(self, str(game.seconds or 3))
         label(self, f"{self.profile.label}  /  引擎资源", True).pack(anchor="w", pady=(0, 8))
         for name, var, hint in (("线程数", self.threads, "1 – 12"),
@@ -81,7 +85,9 @@ class Settings(Dialog):
             field = entry(bar, var, 10)
             field.pack(side="right", ipady=5)
             label(bar, hint).pack(side="right", padx=15)
-        label(self, "1024 MiB = 1 GiB。引擎还需额外内存。").pack(anchor="w")
+        bar = row(self, 1)
+        button(bar, "轻载 2 线程 / 256 MiB", lambda: self.preset(2, 256, 0)).pack(side="left")
+        button(bar, "6 线程 / 1024 MiB", lambda: self.preset(6, 1024, 3)).pack(side="right")
         def toggle(parent, text, var, action=None):
             tk.Checkbutton(parent, text=text, variable=var, bg=BG, fg=MINT,
                            activebackground=BG, activeforeground=INK, selectcolor=PANEL,
@@ -101,10 +107,20 @@ class Settings(Dialog):
                            bg=BG, fg=MINT, selectcolor=PANEL, font=(FONT, 10)).pack(side="left")
         self.time_field.pack(side="right", ipady=4)
         label(bar, "秒（1–300）").pack(side="right")
+        bar = row(self)
+        tk.Radiobutton(bar, text="棋钟", variable=self.pace, value="clock", command=self.sync,
+                       bg=BG, fg=MINT, selectcolor=PANEL, font=(FONT, 10)).pack(side="left")
+        self.clock_fields = []
+        for text, var in (("每方秒数", self.base), ("每步加秒", self.inc)):
+            label(bar, text).pack(side="left", padx=5)
+            field = entry(bar, var, 5)
+            field.pack(side="left", ipady=4)
+            self.clock_fields.append(field)
+        label(self, "棋钟模式关闭预判，双方超时判负。更改时限重置余时。").pack(anchor="w")
         label(self, "从第 1、6、11、21、31、41 回合起，按段用时（秒）").pack(anchor="w")
         label(self, "渐进   0.6 / 1.5 / 3 / 5 / 7 / 9").pack(anchor="w")
         label(self, "均衡   0.8 / 1.6 / 2.8 / 3.6 / 4.2 / 5").pack(anchor="w")
-        label(self, "应用后会在本机记住设置，保留当前对局。").pack(anchor="w", pady=(10, 0))
+        toggle(row(self, 1), "动态加时（仅渐进、均衡，被将军或可升变）", self.dynamic)
         tk.Label(self, textvariable=self.error, fg="#ffac95", bg=BG,
                  font=(FONT, 10)).pack(anchor="w", pady=3)
         self.actions("应用", self.reset)
@@ -113,8 +129,17 @@ class Settings(Dialog):
         self.show()
 
     def sync(self):
+        for field in self.clock_fields:
+            field.config(state="normal" if self.pace.get() == "clock" else "disabled")
         self.cap_field.config(state="normal" if self.ponder.get() else "disabled")
         self.time_field.config(state="disabled" if self.pace.get() != "fixed" else "normal")
+
+    def preset(self, threads, memory, cap):
+        self.threads.set(threads)
+        self.memory.set(memory)
+        self.ponder.set(bool(cap))
+        self.limit.set(str(cap or 30))
+        self.sync()
 
     def reset(self):
         self.threads.set(self.profile.threads)
@@ -129,11 +154,14 @@ class Settings(Dialog):
             values = (int(self.threads.get()), int(self.memory.get()))
             cap = int(self.limit.get()) if self.ponder.get() else 0
             seconds = None if self.pace.get() != "fixed" else int(self.seconds.get())
+            clock = (int(self.base.get()), int(self.inc.get())) if self.pace.get() == "clock" else None
         except ValueError:
             self.error.set("请填写整数")
             return
         try:
             check_resources(*values)
+            if clock and not (1 <= clock[0] <= 7200 and 0 <= clock[1] <= 60):
+                raise ValueError("每方 1–7200 秒，每步加 0–60 秒")
             if not 0 <= cap <= 600:
                 raise ValueError("预判上限应为 0–600 秒")
             if seconds is not None and not 1 <= seconds <= 300:
@@ -141,7 +169,8 @@ class Settings(Dialog):
         except ValueError as exc:
             self.error.set(str(exc))
             return
-        self.done((values, cap if cap or not self.ponder.get() else -1, seconds, self.pace.get() == "quick"))
+        self.done((values, cap if cap or not self.ponder.get() else -1, seconds,
+                   self.pace.get() == "quick", clock, self.dynamic.get()))
 
 
 class Editor(Dialog):

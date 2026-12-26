@@ -1,13 +1,16 @@
 """Offline desktop chess. Run with python play.py."""
 from dataclasses import replace
 from queue import Empty
+import sqlite3
 import time
 import tkinter as tk
 
-from match import Game, Player, MODES
+from match import Clock, Game, Player, MODES
 from fen import START, pieces
 from board import BG, PANEL, MINT, INK, MUTED, DARK, FONT, button, sprites, square, draw_board
 from dialogs import Settings, Editor
+import history
+from review import Review
 import session
 
 
@@ -15,6 +18,8 @@ class App:
     def __init__(self, root, path=None):
         self.root = root
         self.path = path
+        self.history_path = path.with_name("history.sqlite3") if path else None
+        self.review = None
         self.saved = None
         try:
             self.game, self.overrides, self.caps = session.load(path)
@@ -23,6 +28,7 @@ class App:
             self.path = None  # Preserve a damaged file for manual recovery.
         self.dialog = None
         self.rev = 0
+        self.started = None
         self.pos = self.selected = self.drag = None
         self.resize_job = self.animation = None
         self.busy = True
@@ -65,7 +71,16 @@ class App:
                 buttons[key] = w
             return buttons
 
-        label("STOCKFISH   /   19", 11, MINT, True)
+        header = tk.Frame(side, bg=BG)
+        header.pack(fill="x", pady=(0, 2))
+        tk.Label(header, text="STOCKFISH  /  19", bg=BG, fg=MINT,
+                 font=(FONT, 10, "bold")).pack(side="left")
+        self.browse = button(header, "对局历史", self.open_history)
+        self.archive = button(header, "保存本局", self.save_game)
+        self.browse.pack(side="right")
+        self.archive.pack(side="right", padx=4)
+        if not self.history_path:
+            self.browse.config(state="disabled")
         self.status = label("", 16, INK, True)
         self.detail = label("")
         self.origin = label("", 9)
@@ -112,17 +127,46 @@ class App:
             self.canvas.config(width=size*8, height=size*8)
             self.draw()
 
+    def open_history(self):
+        if self.review is None or not self.review.winfo_exists():
+            self.review = Review(self.root, self.history_path)
+        else:
+            self.review.deiconify()
+            self.review.lift()
+        self.review.focus_set()
+
+    def save_game(self):
+        try:
+            ident = history.save(self.history_path, self.game, self.pos, self.result)
+        except (OSError, sqlite3.Error, ValueError):
+            self.footer.config(text="历史保存失败，请检查目录或稍后重试", fg="#ffac95")
+            return
+        self.footer.config(text=f"已保存至对局历史   ·   #{ident}", fg=MINT)
+        if self.review is not None and self.review.winfo_exists():
+            self.review.refresh()
+
     def autosave(self):
         if not self.path or self.saved == self.game:
             return
         try:
             session.save(self.path, self.game, self.overrides, self.caps)
             self.saved = self.game
-            self.footer.config(text="已在本机保存   ·   Ctrl+Z 回退", fg=MUTED)
+            self.footer.config(text="已自动保存   ·   Ctrl+Z 回退", fg=MUTED)
         except OSError:
             self.footer.config(text="保存失败，请检查目录和磁盘空间", fg="#ffac95")
 
+    def elapsed(self):
+        return round((time.monotonic() - self.started)*1000) if self.started is not None else 0
+
+    def settle(self, game):
+        if self.started is not None and game.clock is self.game.clock:
+            return replace(game, clock=game.clock.charge(self.pos.side, self.elapsed()))
+        return game
+
     def submit(self, game, new=False):
+        if not new:
+            game = self.settle(game)
+        self.started = None
         self.game = game
         self.rev += 1
         self.busy = True
@@ -142,9 +186,10 @@ class App:
                             fg=MINT if game.resources or game.ponder_limit is not None else MUTED)
         self.origin.config(text="标准开局" if game.start == START else "自定义棋局 · 重新开局可重试")
         self.tools["undo"].config(state="normal" if game.undo_index is not None else "disabled")
+        self.archive.config(state="disabled")
         self.tools["editor"].config(state="disabled")
         for buttons, active in ((self.colors, game.human), (self.modes, game.mode),
-                                (self.times, "quick" if game.quick else game.seconds)):
+                                (self.times, "clock" if game.clock else "quick" if game.quick else game.seconds)):
             for k, w in buttons.items():
                 w.config(bg=MINT if k == active else PANEL, fg=BG if k == active else INK)
         self.controls["stop"].config(text="继续对弈" if game.paused else "停止搜索")
@@ -152,7 +197,9 @@ class App:
         self.draw()
 
     def restart(self, human, start=START):
-        self.submit(Game(self.game.mode, human, self.game.seconds, quick=self.game.quick, start=start,
+        clock = self.game.clock
+        self.submit(Game(self.game.mode, human, self.game.seconds, quick=self.game.quick, dynamic=self.game.dynamic, start=start,
+                         clock=Clock.fresh(clock.base, clock.inc) if clock else None,
                          resources=self.game.resources, ponder_limit=self.game.ponder_limit), True)
 
     def mode(self, key):
@@ -161,8 +208,11 @@ class App:
                                 ponder_limit=self.caps.get(key)))
 
     def seconds(self, value):
+        if self.game.clock and self.game.clock.result:
+            self.detail.config(text="请先重新开局或回退，再切换用时")
+            return
         quick = value == "quick"
-        updated = replace(self.game, seconds=None if quick else value, quick=quick)
+        updated = replace(self.game, seconds=None if quick else value, quick=quick, clock=None)
         if updated != self.game:
             self.submit(updated)
 
@@ -192,7 +242,7 @@ class App:
                 if setup:
                     self.restart(*setup)
                 elif not original.paused:
-                    self.submit(original)
+                    self.submit(replace(self.game, paused=False))
 
             self.dialog = Editor(self.root, self.pos.fen, original.human, finish)
             if not original.paused:
@@ -202,7 +252,16 @@ class App:
         self.dialog = None
         if values is None:
             return
-        limits, cap, seconds, quick = values
+        limits, cap, seconds, quick, control, dynamic = values
+        clock = None
+        if control:
+            clock = self.game.clock
+            base, inc = (x * 1000 for x in control)
+            if not clock or (clock.base, clock.inc) != (base, inc):
+                clock = Clock.fresh(base, inc)
+        if self.game.clock and self.game.clock.result and clock != self.game.clock:
+            self.detail.config(text="请先重新开局或回退，再切换用时")
+            return
         mode = self.game.mode
         default = Game(mode)
         for mapping, value, preset in ((self.overrides, limits, default.limits),
@@ -212,7 +271,7 @@ class App:
             else:
                 mapping[mode] = value
         game = replace(self.game, resources=self.overrides.get(mode),
-                       ponder_limit=self.caps.get(mode), seconds=seconds, quick=quick)
+                       ponder_limit=self.caps.get(mode), seconds=seconds, quick=quick, clock=clock, dynamic=dynamic)
         if game != self.game:
             self.submit(game)
 
@@ -237,6 +296,8 @@ class App:
             if rev != self.rev:
                 continue
             if kind == "error":
+                self.game = self.settle(self.game)
+                self.started = None
                 self.state = "error"
                 self.busy = True
                 self.status.config(text="引擎错误")
@@ -252,32 +313,49 @@ class App:
                 self.detail.config(text="预判已达上限 · 结果已保留")
             elif kind == "board":
                 self.render(*data)
+        if self.started is not None:
+            clock = self.settle(self.game).clock
+            self.show_clock(clock)
+            if clock.result and self.pos.side == self.game.human:
+                self.submit(replace(self.game, clock=clock))
         self.poll_job = self.root.after(15 if self.state in ("thinking", "hit") else 35, self.poll)
+
+    def show_clock(self, clock):
+        w, b = clock.remaining
+        self.tempo.config(text=f"白 {w/1000:.1f} 秒   黑 {b/1000:.1f} 秒   +{clock.inc//1000}")
 
     def render(self, game, pos, result, state):
         old = self.pos
         self.game, self.pos, self.result, self.state = game, pos, result, state
+        self.started = time.monotonic() if game.clock and not result and not game.paused else None
         self.last_search = "预判" if state == "ponder" else "搜索"
         self.busy = bool(result or game.paused or pos.side != game.human)
         title = result or ("已暂停" if game.paused else "引擎思考中" if self.busy
                            else "轮到你 · 被将军" if pos.check else "轮到你走")
         self.status.config(text=title)
-        hints = {"idle": "点击或拖动棋子", "ponder": "正在后台预判",
+        hints = {"book": "开局库命中", "capped": "已保留预判结果", "idle": "点击或拖动棋子", "ponder": "正在后台预判",
                  "hit": "预判命中", "thinking": "正在搜索", "forced": "唯一合法走法"}
         self.detail.config(text="点击重新开局或回退" if result else
                            "点击继续对弈恢复棋局" if game.paused else hints[state])
         number = int(pos.fen.split()[5])
         pacing = "均衡" if game.quick else "渐进" if game.seconds is None else "固定"
-        self.tempo.config(text=f"第 {number} 回合   /   {pacing}用时   {game.budget_ms(pos)/1000:g} 秒")
+        if game.clock:
+            self.show_clock(game.clock)
+        else:
+            if game.dynamic and not game.seconds and game.budget_ms(pos) > replace(game, dynamic=False).budget_ms(pos):
+                pacing += "加时"
+            self.tempo.config(text=f"第 {number} 回合   /   {pacing}用时   {game.budget_ms(pos)/1000:g} 秒")
         self.controls["stop"].config(state="disabled" if result else "normal")
         self.controls["now"].config(state="normal" if state in ("thinking", "hit") else "disabled")
+        if self.history_path:
+            self.archive.config(state="normal")
         self.tools["editor"].config(state="normal")
         self.tools["undo"].config(state="normal" if game.undo_index is not None else "disabled")
         self.log.delete(0, "end")
         for row in game.move_rows():
             self.log.insert("end", row)
         self.log.yview_moveto(1)
-        if state in ("thinking", "forced"):
+        if state in ("thinking", "forced", "book"):
             self.stats(None)
         self.draw()
         if old and game.moves and game.previous and game.previous[-1] == old.key:
@@ -367,7 +445,8 @@ class App:
             self.draw()
 
     def play(self, move):
-        self.submit(self.game.play(self.pos, move))
+        if not self.busy:
+            self.submit(self.game.play(self.pos, move, self.elapsed()))
 
     def close(self):
         self.root.withdraw()
@@ -377,6 +456,7 @@ class App:
         if self.animation:
             self.root.after_cancel(self.animation)
         if not self.game.moves or self.game.previous:
+            self.game = self.settle(self.game)
             self.autosave()
         self.worker.requests.put(None)
         self.worker.join()

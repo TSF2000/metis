@@ -7,7 +7,8 @@ from tempfile import NamedTemporaryFile
 
 from analyze import check_resources, MODES
 from fen import START, validate_fen
-from match import Game
+from match import Clock, Game
+from dataclasses import asdict
 
 SESSION = Path(__file__).resolve().parent / ".local" / "session.json"
 
@@ -27,6 +28,9 @@ def load(path):
         raise ValueError("存档档位或执棋方无效")
     if seconds is not None and (type(seconds) is not int or not 1 <= seconds <= 300):
         raise ValueError("存档思考时间无效")
+    dynamic = data.get("dynamic", False)
+    if type(dynamic) is not bool:
+        raise ValueError("存档动态加时设置无效")
     quick = data.get("quick", False)
     if type(quick) is not bool or (quick and seconds is not None):
         raise ValueError("存档用时方案无效")
@@ -47,15 +51,31 @@ def load(path):
     if prediction != "" and not valid_move(prediction):
         raise ValueError("存档预测走法无效")
     start = validate_fen(data["start"])
-    paused = bool(moves or start != START or human == "b" or data["paused"])
+    clock = None
+    raw = data.get("clock")
+    if raw is not None:
+        base, inc = raw["base"], raw["inc"]
+        history = raw["history"]
+        if (quick or seconds is not None or type(base) is not int or type(inc) is not int
+                or not 1000 <= base <= 7200000 or not 0 <= inc <= 60000
+                or base % 1000 or inc % 1000 or not isinstance(history, list)
+                or len(history) > len(moves)):
+            raise ValueError("存档棋钟设置无效")
+        for pair in history + [raw["remaining"]]:
+            if (not isinstance(pair, list) or len(pair) != 2 or
+                    any(type(t) is not int or not 0 <= t <= base + len(moves)*inc for t in pair)):
+                raise ValueError("存档余时无效")
+        clock = Clock(base, inc, tuple(raw["remaining"]), tuple(map(tuple, history)))
+    paused = bool(clock or moves or start != START or human == "b" or data["paused"])
     return Game(mode, human, seconds, tuple(moves), paused=paused, prediction=prediction,
-                start=start, quick=quick, resources=limits.get(mode), ponder_limit=caps.get(mode)), limits, caps
+                start=start, dynamic=dynamic, quick=quick, clock=clock, resources=limits.get(mode),
+                ponder_limit=caps.get(mode)), limits, caps
 
 
 def save(path, game, limits, caps):
-    data = dict(version=1, quick=game.quick, mode=game.mode, human=game.human, seconds=game.seconds,
+    data = dict(version=1, dynamic=game.dynamic, quick=game.quick, mode=game.mode, human=game.human, seconds=game.seconds,
                 limits=limits, caps=caps, moves=game.moves, prediction=game.prediction,
-                start=game.start, paused=game.paused)
+                start=game.start, paused=game.paused, clock=asdict(game.clock) if game.clock else None)
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                             suffix=".tmp", delete=False) as out:

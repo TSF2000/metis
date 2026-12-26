@@ -16,6 +16,20 @@ class RealTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.q = Queue(Path(folder.name)/"q.sqlite",manifest("mac")+manifest("laptop"),validate)
 
+    def test_calibration(self):
+        ids = set()
+        for role in ("desktop", "laptop", "mac"):
+            jobs = manifest(role)
+            self.assertEqual(len(jobs), 2)
+            for job, reference in zip(jobs, manifest("desktop")):
+                self.assertEqual(job["target"], role)
+                self.assertEqual(job["kind"], "calibration")
+                self.assertEqual((job["threads"], job["hash_mib"]), (1, 64))
+                self.assertEqual(job, dict(reference, id=job["id"], target=role))
+                ids.add(job["id"])
+            self.assertNotEqual(jobs[0]["fen"], jobs[1]["fen"])
+        self.assertEqual(len(ids), 6)
+
     def test_pinning(self):
         def claim(name,t):
             return self.q.run("claim",dict(worker=name),t)

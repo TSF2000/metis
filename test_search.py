@@ -115,6 +115,11 @@ class SearchTests(unittest.TestCase):
         self.assertFalse(self.player.engine.active)
         self.assertIn("go ponder movetime 600", self.commands)
         cached = self.player.cached.split()[1]
+        self.request(replace(start, paused=True))
+        self.board("idle")
+        self.request(start)
+        self.board("capped")
+        self.assertEqual(self.commands.count("go ponder movetime 600"), 1)
         self.request(self.player.predicted)
         self.board("hit")
         game, _ = self.event("board")[:2]
