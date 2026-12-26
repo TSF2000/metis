@@ -1,0 +1,389 @@
+"""Offline desktop chess. Run with python play.py."""
+from dataclasses import replace
+from queue import Empty
+import time
+import tkinter as tk
+
+from match import Game, Player, MODES
+from fen import START, pieces
+from board import BG, PANEL, MINT, INK, MUTED, DARK, FONT, button, sprites, square, draw_board
+from dialogs import Settings, Editor
+import session
+
+
+class App:
+    def __init__(self, root, path=None):
+        self.root = root
+        self.path = path
+        self.saved = None
+        try:
+            self.game, self.overrides, self.caps = session.load(path)
+        except (OSError, ValueError, AttributeError, KeyError, TypeError):
+            self.game, self.overrides, self.caps = Game(), {}, {}
+            self.path = None  # Preserve a damaged file for manual recovery.
+        self.dialog = None
+        self.rev = 0
+        self.pos = self.selected = self.drag = None
+        self.resize_job = self.animation = None
+        self.busy = True
+        self.result = ""
+        self.state = "idle"
+        self.last_stats = None
+        self.last_search = "搜索"
+        self.dragged_move = None
+        self.root.title("Metis   /   Stockfish 19")
+        root.configure(bg=BG)
+        self.size = min(88, (root.winfo_screenheight()-125)//8,
+                        (root.winfo_screenwidth()-380)//8)
+        self.icons = sprites(self.size)
+        n = self.size*8
+        side = tk.Frame(root, bg=BG, width=304, height=n)
+        side.pack(side="right", fill="y", padx=(0, 16), pady=14)
+        side.pack_propagate(False)
+        area = tk.Frame(root, width=n, height=n, bg=BG)
+        area.pack(side="left", fill="both", expand=True, padx=16, pady=14)
+        self.canvas = tk.Canvas(area, width=n, height=n, highlightthickness=0, bg=PANEL)
+        self.canvas.place(relx=.5, rely=.5, anchor="center")
+        area.bind("<Configure>", self.resize)
+        self.canvas.bind("<Button-1>", self.press)
+        self.canvas.bind("<B1-Motion>", self.drag_piece)
+        self.canvas.bind("<ButtonRelease-1>", self.release)
+
+        def label(title, size=10, color=MUTED, bold=False):
+            w = tk.Label(side, text=title, anchor="w", bg=BG, fg=color,
+                         font=(FONT, size, "bold" if bold else "normal"))
+            w.pack(fill="x")
+            return w
+
+        def group(items, action):
+            row = tk.Frame(side, bg=BG)
+            row.pack(fill="x", pady=(3, 7))
+            buttons = {}
+            for key, name in items:
+                w = button(row, name, lambda k=key: action(k), width=1)
+                w.pack(side="left", fill="x", expand=True, padx=1)
+                buttons[key] = w
+            return buttons
+
+        label("STOCKFISH   /   19", 11, MINT, True)
+        self.status = label("", 16, INK, True)
+        self.detail = label("")
+        self.origin = label("", 9)
+        self.colors = group([("w", "执白新局"), ("b", "执黑新局")], self.restart)
+        self.profile = label("")
+        self.modes = group([(k, p.label) for k, p in MODES.items()], self.mode)
+        self.tempo = label("", 9)
+        self.times = group([(None, "渐进"), ("quick", "均衡"), (1, "1 秒"), (3, "3 秒"), (10, "10 秒"), (30, "30 秒")],
+                           self.seconds)
+        self.controls = group([("now", "立即走棋"), ("stop", "停止搜索"), ("new", "重新开局")], self.control)
+        self.tools = group([("undo", "回退"), ("editor", "自定义棋局"), ("settings", "高级设置")],
+                           self.tool)
+        root.bind("<Control-z>", lambda event: self.tools["undo"].invoke())
+        self.search_label = label("引擎性能", 9, MINT, True)
+        self.metrics = tk.Label(side, bg=PANEL, fg=INK, padx=9, pady=6, anchor="w",
+                                font=(FONT, 10), justify="left", text="深度  —      速度  —\n节点  —      Hash  —")
+        self.metrics.pack(fill="x", pady=(3, 6))
+        label("着法记录          白方              黑方", 9)
+        self.log = tk.Listbox(side, font=("Consolas", 11), bg=PANEL, fg=INK,
+                              selectbackground=DARK, bd=0, highlightthickness=0, height=3)
+        self.footer = tk.Label(side, text="", font=(FONT, 9), fg=MUTED, bg=BG, anchor="w")
+        self.footer.pack(side="bottom", fill="x", pady=(4, 0))
+        if path and not self.path:
+            self.footer.config(text="存档损坏，已保留原文件并停用保存", fg="#ffac95")
+        self.log.pack(fill="both", expand=True, pady=(3, 0))
+        root.minsize(805, 610)
+        self.worker = Player()
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self.worker.start()
+        self.submit(self.game, True)
+        self.poll_job = root.after(15, self.poll)
+
+    def resize(self, event):
+        if self.resize_job:
+            self.root.after_cancel(self.resize_job)
+        size = max(24, min(event.width, event.height)//8)
+        self.resize_job = self.root.after(90, self.fit, size)
+
+    def fit(self, size):
+        self.resize_job = None
+        if size != self.size:
+            self.size = size
+            self.icons = sprites(size)
+            self.canvas.config(width=size*8, height=size*8)
+            self.draw()
+
+    def autosave(self):
+        if not self.path or self.saved == self.game:
+            return
+        try:
+            session.save(self.path, self.game, self.overrides, self.caps)
+            self.saved = self.game
+            self.footer.config(text="已在本机保存   ·   Ctrl+Z 回退", fg=MUTED)
+        except OSError:
+            self.footer.config(text="保存失败，请检查目录和磁盘空间", fg="#ffac95")
+
+    def submit(self, game, new=False):
+        self.game = game
+        self.rev += 1
+        self.busy = True
+        self.selected = None
+        self.status.config(text="正在恢复…" if game.moves and not game.previous else "准备中…")
+        self.detail.config(text="")
+        self.controls["now"].config(state="disabled")
+        if new:
+            self.pos = None
+            self.result = ""
+            self.log.delete(0, "end")
+            self.stats(None)
+        threads, memory = game.limits
+        cap = game.ponder_seconds
+        hint = f"{cap} 秒" if cap > 0 else "不限" if cap else "关"
+        self.profile.config(text=f"{threads} 线程   /   {memory} MiB   /   预判 {hint}",
+                            fg=MINT if game.resources or game.ponder_limit is not None else MUTED)
+        self.origin.config(text="标准开局" if game.start == START else "自定义棋局 · 重新开局可重试")
+        self.tools["undo"].config(state="normal" if game.undo_index is not None else "disabled")
+        self.tools["editor"].config(state="disabled")
+        for buttons, active in ((self.colors, game.human), (self.modes, game.mode),
+                                (self.times, "quick" if game.quick else game.seconds)):
+            for k, w in buttons.items():
+                w.config(bg=MINT if k == active else PANEL, fg=BG if k == active else INK)
+        self.controls["stop"].config(text="继续对弈" if game.paused else "停止搜索")
+        self.worker.requests.put((self.rev, game, new))
+        self.draw()
+
+    def restart(self, human, start=START):
+        self.submit(Game(self.game.mode, human, self.game.seconds, quick=self.game.quick, start=start,
+                         resources=self.game.resources, ponder_limit=self.game.ponder_limit), True)
+
+    def mode(self, key):
+        if key != self.game.mode:
+            self.submit(replace(self.game, mode=key, resources=self.overrides.get(key),
+                                ponder_limit=self.caps.get(key)))
+
+    def seconds(self, value):
+        quick = value == "quick"
+        updated = replace(self.game, seconds=None if quick else value, quick=quick)
+        if updated != self.game:
+            self.submit(updated)
+
+    def control(self, key):
+        if key == "new":
+            self.restart(self.game.human, self.game.start)
+        elif key == "now":
+            self.worker.force_revision = self.rev
+            self.controls["now"].config(state="disabled")
+        elif self.state == "error":
+            self.submit(self.game)
+        else:
+            self.submit(replace(self.game, paused=not self.game.paused))
+
+    def tool(self, key):
+        if self.dialog:
+            return
+        if key == "undo":
+            self.submit(self.game.undo())
+        elif key == "settings":
+            self.dialog = Settings(self.root, self.game, self.apply_limits)
+        elif key == "editor":
+            original = self.game
+
+            def finish(setup):
+                self.dialog = None
+                if setup:
+                    self.restart(*setup)
+                elif not original.paused:
+                    self.submit(original)
+
+            self.dialog = Editor(self.root, self.pos.fen, original.human, finish)
+            if not original.paused:
+                self.submit(replace(original, paused=True))
+
+    def apply_limits(self, values):
+        self.dialog = None
+        if values is None:
+            return
+        limits, cap, seconds, quick = values
+        mode = self.game.mode
+        default = Game(mode)
+        for mapping, value, preset in ((self.overrides, limits, default.limits),
+                                       (self.caps, cap, default.ponder_seconds)):
+            if value == preset:
+                mapping.pop(mode, None)
+            else:
+                mapping[mode] = value
+        game = replace(self.game, resources=self.overrides.get(mode),
+                       ponder_limit=self.caps.get(mode), seconds=seconds, quick=quick)
+        if game != self.game:
+            self.submit(game)
+
+    def stats(self, data):
+        self.last_stats = data
+        if data:
+            depth, nps, nodes, hashfull, ms = data
+            line = (f"深度  {depth}      速度  {nps/1e6:.2f} 百万节点/秒\n"
+                    f"节点  {nodes/1e6:.2f} M      Hash  {hashfull/10:.1f}%")
+            self.search_label.config(text=f"引擎性能    /    {self.last_search}用时 {ms/1000:.2f} 秒")
+        else:
+            line = "深度  —      速度  —\n节点  —      Hash  —"
+            self.search_label.config(text="引擎性能")
+        self.metrics.config(text=line)
+
+    def poll(self):
+        while True:
+            try:
+                rev, kind, *data = self.worker.events.get_nowait()
+            except Empty:
+                break
+            if rev != self.rev:
+                continue
+            if kind == "error":
+                self.state = "error"
+                self.busy = True
+                self.status.config(text="引擎错误")
+                self.detail.config(text=data[0], wraplength=295)
+                self.controls["now"].config(state="disabled")
+                self.controls["stop"].config(state="normal", text="重试")
+            elif kind == "recovering":
+                self.status.config(text="正在重启引擎…")
+            elif kind == "depth":
+                self.stats(data)
+            elif kind == "capped":
+                self.state = "capped"
+                self.detail.config(text="预判已达上限 · 结果已保留")
+            elif kind == "board":
+                self.render(*data)
+        self.poll_job = self.root.after(15 if self.state in ("thinking", "hit") else 35, self.poll)
+
+    def render(self, game, pos, result, state):
+        old = self.pos
+        self.game, self.pos, self.result, self.state = game, pos, result, state
+        self.last_search = "预判" if state == "ponder" else "搜索"
+        self.busy = bool(result or game.paused or pos.side != game.human)
+        title = result or ("已暂停" if game.paused else "引擎思考中" if self.busy
+                           else "轮到你 · 被将军" if pos.check else "轮到你走")
+        self.status.config(text=title)
+        hints = {"idle": "点击或拖动棋子", "ponder": "正在后台预判",
+                 "hit": "预判命中", "thinking": "正在搜索", "forced": "唯一合法走法"}
+        self.detail.config(text="点击重新开局或回退" if result else
+                           "点击继续对弈恢复棋局" if game.paused else hints[state])
+        number = int(pos.fen.split()[5])
+        pacing = "均衡" if game.quick else "渐进" if game.seconds is None else "固定"
+        self.tempo.config(text=f"第 {number} 回合   /   {pacing}用时   {game.budget_ms(pos)/1000:g} 秒")
+        self.controls["stop"].config(state="disabled" if result else "normal")
+        self.controls["now"].config(state="normal" if state in ("thinking", "hit") else "disabled")
+        self.tools["editor"].config(state="normal")
+        self.tools["undo"].config(state="normal" if game.undo_index is not None else "disabled")
+        self.log.delete(0, "end")
+        for row in game.move_rows():
+            self.log.insert("end", row)
+        self.log.yview_moveto(1)
+        if state in ("thinking", "forced"):
+            self.stats(None)
+        self.draw()
+        if old and game.moves and game.previous and game.previous[-1] == old.key:
+            last = game.moves[-1]
+            if last != self.dragged_move:
+                self.animate(last)
+        self.dragged_move = None
+        self.autosave()
+
+    def square(self, x, y):
+        return square(x, y, self.game.human == "b")
+
+    def draw(self):
+        if self.animation:
+            self.root.after_cancel(self.animation)
+            self.animation = None
+        self.drag = None
+        if not self.pos:
+            self.canvas.delete("all")
+            return
+        last = self.game.moves[-1] if self.game.moves else ""
+        targets = {m[2:4] for m in self.pos.legal if m[:2] == self.selected}
+        king = "K" if self.pos.side == "w" else "k"
+        draw_board(self.canvas, self.size, self.icons, pieces(self.pos.fen),
+                   self.game.human == "b", last, self.selected, targets,
+                   king if self.pos.check else None)
+
+    def animate(self, move):
+        tag = "piece-"+move[2:4]
+        coords = self.canvas.coords(tag)
+        if not coords:
+            return
+        x, y = coords
+        scale = self.size * (1 if self.game.human == "w" else -1)
+        dx = (ord(move[0])-ord(move[2]))*scale
+        dy = (int(move[3])-int(move[1]))*scale
+        start = time.monotonic()
+        self.canvas.tag_raise(tag)
+
+        def frame():
+            left = max(0, 1-(time.monotonic()-start)/.115)**2
+            self.canvas.coords(tag, x+dx*left, y+dy*left)
+            self.animation = self.root.after(12, frame) if left else None
+        frame()
+
+    def press(self, event):
+        self.click(event)
+        if not self.busy and self.selected:
+            self.drag = (event.x, event.y, self.selected)
+
+    def drag_piece(self, event):
+        if self.drag:
+            x, y, sq = self.drag
+            if abs(event.x-x)+abs(event.y-y) > 4:
+                tag = "piece-"+sq
+                self.canvas.tag_raise(tag)
+                self.canvas.coords(tag, event.x, event.y)
+
+    def release(self, event):
+        if not self.drag:
+            return
+        _, _, sq = self.drag
+        self.draw()
+        if (0 <= event.x < self.size*8 and 0 <= event.y < self.size*8 and
+                self.square(event.x//self.size, event.y//self.size) != sq):
+            self.dragged_move = sq + self.square(event.x//self.size, event.y//self.size)
+            self.click(event)
+            if not self.busy:
+                self.dragged_move = None
+
+    def click(self, event):
+        if self.busy or self.dialog:
+            return
+        sq = self.square(event.x//self.size, event.y//self.size)
+        legal = self.pos.legal
+        choices = [m for m in legal if m[:2] == self.selected and m[2:4] == sq]
+        if len(choices) > 1:
+            menu = tk.Menu(self.root, tearoff=False, font=(FONT, 12))
+            for suffix, name in zip("qrbn", "后车象马"):
+                move = self.selected + sq + suffix
+                menu.add_command(label="升变为"+name, command=lambda m=move: self.play(m))
+            menu.tk_popup(event.x_root, event.y_root)
+        elif choices:
+            self.play(choices[0])
+        else:
+            self.selected = sq if sq != self.selected and any(m.startswith(sq) for m in legal) else None
+            self.draw()
+
+    def play(self, move):
+        self.submit(self.game.play(self.pos, move))
+
+    def close(self):
+        self.root.withdraw()
+        self.root.after_cancel(self.poll_job)
+        if self.resize_job:
+            self.root.after_cancel(self.resize_job)
+        if self.animation:
+            self.root.after_cancel(self.animation)
+        if not self.game.moves or self.game.previous:
+            self.autosave()
+        self.worker.requests.put(None)
+        self.worker.join()
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    window = tk.Tk()
+    App(window, session.SESSION)
+    window.mainloop()

@@ -1,0 +1,408 @@
+"""Single-owner UCI session. Tk submits immutable game snapshots."""
+from dataclasses import dataclass, replace
+from queue import Queue, Empty
+from threading import Thread
+import subprocess
+import time
+
+from analyze import ENGINE, MODES, DEFAULT_MODE, engine_options, check_resources
+from fen import START, pieces, validate_fen
+
+
+TRIAL = (800, 1600, 2800, 3600, 4200, 5000)
+
+
+def pace_ms(fullmove, quick=False):
+    """Follow the game clock's move number, including black-to-move setups."""
+    budgets = TRIAL if quick else (600, 1500, 3000, 5000, 7000, 9000)
+    return budgets[sum(fullmove > last for last in (5, 10, 20, 30, 40))]
+
+
+@dataclass(frozen=True)
+class Position:
+    fen: str
+    check: bool
+    legal: tuple
+
+    @property
+    def side(self):
+        return self.fen.split()[1]
+
+    @property
+    def key(self):
+        layout, side, rights, ep = self.fen.split()[:4]
+        # A pinned pawn may have a nominal but unusable en passant target.
+        board = pieces(self.fen)
+        if not any(m[2:4] == ep and board[m[:2]].lower() == "p" for m in self.legal):
+            ep = "-"
+        return layout, side, rights, ep
+
+    def result(self, previous):
+        if not self.legal:
+            if self.check:
+                return "将死 · " + ("黑方胜" if self.side == "w" else "白方胜")
+            return "和棋 · 逼和"
+        if previous.count(self.key) >= 2:
+            return "和棋 · 三次重复"
+        if int(self.fen.split()[4]) >= 100:
+            return "和棋 · 五十回合"
+        material = [(s, p.lower()) for s, p in pieces(self.fen).items() if p.lower() != "k"]
+        if (len(material) == 1 and material[0][1] == "n" or
+                all(p == "b" for s, p in material) and
+                len({(ord(s[0])+int(s[1])) % 2 for s, p in material}) <= 1):
+            return "和棋 · 子力不足"
+        return ""
+
+
+@dataclass(frozen=True)
+class Game:
+    mode: str = DEFAULT_MODE
+    human: str = "w"
+    seconds: int | None = None
+    moves: tuple = ()
+    previous: tuple = ()
+    paused: bool = False
+    prediction: str = ""
+    start: str = START
+    resources: tuple | None = None
+    ponder_limit: int | None = None
+    quick: bool = False
+
+    @property
+    def ponder_seconds(self):
+        if self.ponder_limit is not None:
+            return self.ponder_limit
+        return 30 if MODES[self.mode].ponder else 0
+
+    def budget_ms(self, pos):
+        return self.seconds * 1000 if self.seconds else pace_ms(int(pos.fen.split()[5]), self.quick)
+
+    @property
+    def limits(self):
+        profile = MODES[self.mode]
+        return self.resources or (profile.threads, profile.hash_mib)
+
+    @property
+    def undo_index(self):
+        # Each key records the side to move before that ply.
+        for i in range(len(self.previous)-1, -1, -1):
+            if self.previous[i][1] == self.human:
+                return i
+        return None
+
+    def undo(self):
+        i = self.undo_index
+        if i is None:
+            return self
+        return replace(self, moves=self.moves[:i], previous=self.previous[:i], prediction="")
+
+    def move_rows(self):
+        fields = self.start.split()
+        number = int(fields[5])
+        moves = (("",) if fields[1] == "b" and self.moves else ()) + self.moves
+        for j in range(0, len(moves), 2):
+            black = moves[j+1] if j+1 < len(moves) else ""
+            yield f"{number+j//2:5}.   {moves[j]:7}  {black}"
+
+    def play(self, pos, move):
+        if move not in pos.legal:
+            raise ValueError(f"非法着法 {move}")
+        return replace(self, moves=self.moves+(move,), previous=self.previous+(pos.key,),
+                       prediction="")
+
+
+class Engine:
+    def __init__(self, mode, limits=None, ponder=None, *, executable=ENGINE):
+        self.mode = mode
+        profile = MODES[mode]
+        self.ponder = profile.ponder if ponder is None else ponder
+        self.limits = limits or (profile.threads, profile.hash_mib)
+        check_resources(*self.limits)
+        self.lines = Queue()
+        self.active = False
+        self.process = subprocess.Popen(
+            [executable], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            creationflags=profile.priority | getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            text=True, encoding="utf-8")
+        self.reader = Thread(target=self.read, daemon=True)
+        self.reader.start()
+        try:
+            self.send("uci")
+            self.identity = self.until("id name ")[8:]
+            self.network = self.until("option name EvalFile type string default ").split()[-1]
+            self.until("uciok")
+            for name, value in engine_options(profile._replace(ponder=self.ponder), *self.limits).items():
+                self.send(f"setoption name {name} value {value}")
+            self.ready()
+        except Exception:
+            self.close()
+            raise
+
+    def read(self):
+        try:
+            for line in self.process.stdout:
+                self.lines.put(line.strip())
+        finally:
+            self.lines.put(None)
+
+    def send(self, command):
+        print(command, file=self.process.stdin, flush=True)
+
+    def line(self, timeout):
+        line = self.lines.get(timeout=timeout)
+        if line is None:
+            raise RuntimeError("引擎已退出")
+        return line
+
+    def until(self, prefix, timeout=20):
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                line = self.line(max(0, deadline-time.monotonic()))
+            except Empty:
+                raise TimeoutError(f"引擎超时 {prefix}") from None
+            if line.startswith(prefix):
+                return line
+
+    def ready(self):
+        self.send("isready")
+        self.until("readyok")
+
+    def configure(self, limits, ponder):
+        assert not self.active
+        check_resources(*limits)
+        if self.limits != limits or self.ponder != ponder:
+            for name, old, new in zip(("Threads", "Hash"), self.limits, limits):
+                if old != new:
+                    self.send(f"setoption name {name} value {new}")
+            if self.ponder != ponder:
+                self.send(f"setoption name Ponder value {str(ponder).lower()}")
+            self.ready()
+            self.limits = limits
+            self.ponder = ponder
+
+    def position(self, moves, start=START):
+        assert not self.active
+        base = "startpos" if start == START else "fen " + validate_fen(start)
+        self.send("position " + base + (" moves " + " ".join(moves) if moves else ""))
+        self.send("d")
+        fen = self.until("Fen: ")[5:]
+        check = bool(self.until("Checkers:")[9:].strip())
+        self.send("go perft 1")
+        legal = []
+        while True:
+            line = self.until("")
+            if line.startswith("Nodes searched:"):
+                if int(line.split()[-1]) != len(legal):
+                    raise RuntimeError("合法着法数量不一致")
+                return Position(fen, check, tuple(legal))
+            if line.endswith(": 1") and len(line) in (7, 8):
+                legal.append(line.split(":")[0])
+
+    def search(self, milliseconds, ponder=False):
+        self.send(("go ponder" if ponder else "go") + f" movetime {milliseconds}")
+        self.active = True
+
+    def stop(self):
+        if self.active:
+            self.send("stop")
+            best = self.until("bestmove ", 5)
+            self.active = False
+            return best
+
+    def close(self):
+        p = self.process
+        try:
+            if p.poll() is None:
+                self.send("quit")
+                p.wait(timeout=4)
+        except (OSError, subprocess.TimeoutExpired):
+            p.kill()
+            p.wait()
+        self.reader.join()
+        p.stdout.close()
+        try:
+            p.stdin.close()
+        except BrokenPipeError:
+            pass  # The child exited while a command was buffered.
+
+
+class Player(Thread):
+    """Only this thread issues UCI commands, including stops and retries."""
+    def __init__(self):
+        super().__init__()
+        self.requests = Queue()
+        self.events = Queue()
+        self.engine = None
+        self.predicted = None
+        self.force_revision = None
+        self.current = None
+        self.cached = None
+
+    def reset(self):
+        if self.engine:
+            self.engine.close()
+            self.engine = None
+        self.predicted = self.cached = None
+
+    def emit(self, kind, *data):
+        self.events.put((self.revision, kind, *data))
+
+    def run(self):
+        retried = False
+        try:
+            while True:
+                try:
+                    wait = .05 if self.predicted and not self.cached else .5
+                    try:
+                        request = self.requests.get(timeout=wait)
+                    except Empty:
+                        self.idle()
+                        continue
+                    while request is not None and not self.requests.empty():
+                        request = self.requests.get()
+                    if request is None:
+                        return
+                    self.revision, self.current, new = request
+                    retried = False
+                    self.handle(self.current, new)
+                except Exception as exc:
+                    self.reset()
+                    if (not retried and self.requests.empty()
+                            and isinstance(exc, (OSError, RuntimeError))):
+                        retried = True
+                        self.emit("recovering")
+                        try:
+                            self.handle(self.current, True)
+                            continue
+                        except Exception as retry_error:
+                            self.reset()
+                            exc = retry_error
+                    self.emit("error", str(exc))
+        finally:
+            self.reset()
+
+    def info(self, line):
+        if line.startswith("info depth ") and " nps " in line:
+            fields = line.split()
+            def metric(name):
+                return int(fields[fields.index(name)+1]) if name in fields else 0
+            self.emit("depth", fields[2], metric("nps"), metric("nodes"),
+                      metric("hashfull"), metric("time"))
+
+    def idle(self):
+        engine = self.engine
+        if not engine:
+            return
+        if engine.process.poll() is not None:
+            raise RuntimeError("引擎意外退出")
+        if not self.predicted or self.cached:
+            return
+        while not engine.lines.empty():
+            self.info(engine.line(0))
+        cap = self.predicted.ponder_seconds
+        if cap > 0 and time.monotonic() - self.ponder_start >= cap:
+            # Keep the result only for this precise prediction and history.
+            self.cached = engine.stop()
+            self.emit("capped")
+
+    def human_turn(self, game, pos, result):
+        if (result or game.paused or not game.ponder_seconds
+                or game.prediction not in pos.legal or not self.requests.empty()):
+            return "idle"
+        expected = game.play(pos, game.prediction)
+        future = self.engine.position(expected.moves, expected.start)
+        if future.result(expected.previous) or len(future.legal) == 1:
+            return "idle"
+        self.expected_position = future
+        self.predicted = expected
+        self.ponder_start = time.monotonic()
+        self.engine.search(game.budget_ms(future), ponder=True)
+        return "ponder"
+
+    def prepare(self, game, new):
+        if self.engine:
+            self.engine.stop()
+            if self.engine.mode != game.mode:
+                self.reset()
+        ponder = bool(game.ponder_seconds)
+        if not self.engine:
+            self.engine = Engine(game.mode, game.limits, ponder)
+        else:
+            self.engine.configure(game.limits, ponder)
+            if new:
+                self.engine.send("ucinewgame")
+                self.engine.ready()
+        # Saved moves are untrusted. Validate each ply before passing it to UCI
+        # and reconstruct repetition history rather than trusting serialized keys.
+        if game.moves and not game.previous:
+            replay = replace(game, moves=())
+            for move in game.moves:
+                if not self.requests.empty():
+                    return None
+                before = self.engine.position(replay.moves, replay.start)
+                if before.result(replay.previous):
+                    raise ValueError("存档含终局之后的走法")
+                replay = replay.play(before, move)
+            game = replace(game, previous=replay.previous)
+        return game
+
+    def bestmove(self, budget, hit, cached):
+        engine = self.engine
+        if hit and not cached:
+            engine.send("ponderhit")
+        else:
+            if cached:
+                # If the cap was shorter than the target, keep the warm hash
+                # and spend the remaining budget on the confirmed position.
+                budget -= self.current.ponder_seconds * 1000
+                if budget <= 0:
+                    return cached
+            engine.search(budget)
+        deadline = time.monotonic() + budget/1000 + 10
+        while self.requests.empty():
+            if self.force_revision == self.revision:
+                return engine.stop()
+            if time.monotonic() > deadline:
+                raise TimeoutError("搜索超时")
+            try:
+                line = engine.line(.015)
+            except Empty:
+                continue
+            if line.startswith("bestmove "):
+                engine.active = False
+                return line
+            self.info(line)
+
+    def handle(self, game, new):
+        hit = game == self.predicted and not new
+        cached = self.cached if hit else None
+        self.predicted = self.cached = None
+        if hit:
+            pos = self.expected_position
+        else:
+            game = self.prepare(game, new)
+            if not game or not self.requests.empty():
+                return
+            pos = self.engine.position(game.moves, game.start)
+        self.current = game
+        result = pos.result(game.previous)
+        if not result and not game.paused and pos.side != game.human:
+            forced = len(pos.legal) == 1
+            state = "forced" if forced else "hit" if hit else "thinking"
+            self.emit("board", game, pos, "", state)
+            if forced:
+                game = game.play(pos, pos.legal[0])
+            else:
+                line = self.bestmove(game.budget_ms(pos), hit, cached)
+                if not line or not self.requests.empty():
+                    return
+                fields = line.split()
+                game = game.play(pos, fields[1])
+                if fields[2:3] == ["ponder"]:
+                    game = replace(game, prediction=fields[3])
+            self.current = game
+            pos = self.engine.position(game.moves, game.start)
+            result = pos.result(game.previous)
+        state = self.human_turn(game, pos, result)
+        self.emit("board", game, pos, result, state)

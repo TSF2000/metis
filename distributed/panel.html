@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Metis · 分布式测试</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f3;color:#18382e;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main,nav{width:min(1100px,93%);margin:auto}header{background:#133e33;color:white}
+nav,.row,.actions,.stats,.cell{display:flex;align-items:center;gap:14px}nav,.row,.stats{justify-content:space-between}nav{height:66px}strong{font-size:19px}small,.muted,footer{color:#64776e;font-size:13px}
+nav small{color:#c5ddd1}nav b{font-size:30px;line-height:1}nav span,.tag{background:#e1f1e6;color:#21664a;padding:4px 10px;border-radius:6px;font-size:12px}nav span,.warn{background:#ffedc6;color:#785219}
+h1,h2,p{margin:0}h1{font-size:27px}h2{font-size:16px}.title{margin:30px 0 20px}
+button,a{font:inherit;cursor:pointer;border:1px solid #ced9d2;background:white;color:#18513b;border-radius:8px;padding:8px 15px;text-decoration:none}button:hover,a:hover{background:#e2f1e9}button:disabled{opacity:.5;cursor:wait}#toggle{background:#12664d;color:white;border-color:transparent}#toggle:hover{background:#19533f}
+article{background:white;border:1px solid #dfe6df;border-radius:15px;padding:22px 25px;margin-bottom:18px;min-width:0}
+.grid{display:grid;grid-template-columns:1.35fr 1fr;gap:18px}.number{font-size:36px;font-weight:650;letter-spacing:-1px}.stats b{font-size:21px;display:block}
+.track{height:10px;border-radius:10px;overflow:hidden;display:flex;background:#edf1ed;margin:13px 0 17px}.track i{background:#21835e}.track i+i{background:#e2ae50}
+#chart{height:103px;display:flex;align-items:end;gap:4px;margin:12px 0 5px;background:repeating-linear-gradient(to top,#e9efeb 0 1px,transparent 1px 33%)}#chart i{flex:1;background:#49a27c;border-radius:3px 3px 0 0;min-height:2px}
+.scroll{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:left;margin-top:14px}th,td{padding:12px 10px;border-top:1px solid #edf0ec}th{background:#f7f9f6;font-size:13px;color:#65776e;font-weight:500}td:last-child,th:last-child{text-align:right}td button{padding:4px 11px;font-size:13px}td:first-child{font-weight:600}td{max-width:250px;overflow:hidden;text-overflow:ellipsis}.off{background:#eef0ee;color:#65776e}.empty{text-align:center!important;padding:24px;font-weight:400!important;color:#62776c}
+footer{padding:0 0 30px}#error{background:#fbe6da;padding:12px;margin-top:14px}#hint{margin-top:12px}
+@media(max-width:760px){.grid{display:block}.title{align-items:start;flex-direction:column;gap:10px}article{padding:16px}nav small{display:none}.stats{gap:6px}.actions{gap:8px}h1{font-size:23px}}
+</style>
+<header><nav><div class="cell"><b>♞</b><strong>Metis</strong><small>分布式测试</small></div><div class="cell"><small id="sync">同步中</small><span>模拟实验</span></div></nav></header>
+<main>
+<div id="error" role="alert" hidden></div>
+<div class="row title"><div class="actions"><h1>测试总览</h1><span class="tag" id="state">读取中</span></div>
+<div class="actions"><a href="/results.json" download>导出结果 ↓</a><button id="toggle" disabled>暂停调度</button></div></div>
+<div class="grid">
+<article><div class="row"><h2>任务进度</h2><small id="fraction"></small></div>
+<div class="number" id="percent">—</div><div class="track"><i id="doneBar"></i><i id="activeBar"></i></div>
+<div class="stats"><div>已完成<b id="done">—</b></div><div>执行中<b id="running">—</b></div><div>待领取<b id="pending">—</b></div><div>重领次数<b id="retries">—</b></div></div></article>
+<article><div class="row"><h2>完成速度</h2><small>每 10 秒完成量</small></div>
+<div class="row"><div><span class="number" id="speed">—</span> 个 / 分</div><small>最近 60 秒</small></div>
+<div id="chart"></div><div class="row muted"><span>5 分钟前</span><span>现在</span></div></article>
+</div>
+<article><div class="row"><h2>计算节点</h2><small id="count"></small></div>
+<div class="scroll"><table><thead><tr><th>节点名称</th><th>联系状态</th><th>最近联系</th><th>执行中</th><th>已完成</th><th>调度控制</th></tr></thead><tbody id="nodes"></tbody></table></div>
+<p class="muted" id="hint">暂停后不再派发新任务，已领取的任务继续执行。</p></article>
+<article><div class="row"><h2>最近完成</h2><small>最多显示 12 条</small></div>
+<div class="scroll"><table><thead><tr><th>任务编号</th><th>计算节点</th><th>领取次数</th><th>完成时间</th></tr></thead><tbody id="recent"></tbody></table></div></article>
+<footer>本机数据库 · 每 3 秒刷新 · 最近 60 秒内联系过的节点标为活跃。任务全部完成后节点自动退出。面板不检测调度进程是否存活。</footer>
+</main><script src="/panel.js"></script></html>

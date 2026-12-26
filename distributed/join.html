@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>加入测试 · Metis</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eff4ef;color:#143d31;font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{margin:7vh auto;width:min(92%,490px)}header,.row{display:flex;align-items:center;justify-content:space-between;gap:10px}
+header{margin:0 6px 18px}strong{font-size:21px}small{color:#506e61}article{background:white;padding:clamp(20px,6vw,36px);border:1px solid #dae5dd;border-radius:20px;box-shadow:0 12px 45px #17362509}
+h1{font-size:26px;margin:0}p{margin:5px 0 21px;color:#537366}
+button,input,select{width:100%;font:inherit;border-radius:10px;border:1px solid #c8d8d0;padding:12px;background:white;color:inherit}
+label{display:block;margin:16px 0 5px}button{margin:22px 0 0;cursor:pointer;background:#12674c;color:white;font-weight:600;border:none}button:hover{background:#0b503b}button:disabled{opacity:.6;cursor:wait}
+#leave{background:#edf3ef;color:#195440}input{font:22px monospace;letter-spacing:5px}progress{width:100%;accent-color:#12674c;height:15px;margin:14px 0}
+#notice{color:#974816;margin-top:12px}footer{text-align:center;margin-top:17px}#stats div{padding:10px 0;border-bottom:1px solid #e6ede6}
+[hidden]{display:none!important}.tag{background:#dbeadf;color:#196548;border-radius:20px;padding:4px 13px}
+</style>
+<main><header><strong>♞ Metis</strong><small class="tag">局域网 · 模拟测试</small></header>
+<article>
+<div id="setup"><h1>加入三机联调</h1><p>三台电脑到齐后自动开始，预计约 1 分钟。</p>
+<form id="form"><label for="name">这台电脑</label>
+<select id="name"><option value="laptop">Windows 笔记本 · Ultra 5 125H</option><option value="mac">Mac · M2</option></select>
+<label for="code">本轮配对码</label><input id="code" required pattern="[0-9]{6}" maxlength="6" inputmode="numeric" placeholder="6 位数字" autocomplete="off">
+<button id="start">加入测试 →</button></form></div>
+<div id="live" hidden><h1 id="title"></h1><p id="msg"></p>
+<div class="row">总进度 <strong id="fraction"></strong></div><progress id="bar"></progress>
+<div id="stats"><div class="row">主机 · 7500F <b id="desktop"></b></div>
+<div class="row">Windows · 125H <b id="laptop"></b></div><div class="row">Mac · M2 <b id="mac"></b></div></div>
+<button id="leave">退出测试</button></div>
+<div id="notice" role="alert"></div></article>
+<footer><small>仅验证任务收发，不启动 Stockfish。测试中请保持此页打开。</small></footer></main>
+<script src="/join.js"></script></html>
