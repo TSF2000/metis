@@ -24,8 +24,10 @@ def encode(value):
 
 
 class Queue:
-    def __init__(self, path, cases, validate=None):
+    def __init__(self, path, cases, validate=None, capacities=None):
         self.validate = validate
+        self.capacities = capacities
+        self.profiles = {}
         self.pinned = any("target" in c for c in cases)
         self.path = path
         ids = [case["id"] for case in cases]
@@ -40,7 +42,16 @@ class Queue:
             db.execute("CREATE TABLE IF NOT EXISTS pauses(scope TEXT PRIMARY KEY)")
             db.execute("CREATE TABLE IF NOT EXISTS completed(id TEXT PRIMARY KEY, stamp REAL)")
             existing = db.execute("SELECT payload FROM jobs ORDER BY rowid").fetchall()
-            if existing and existing != [(encode(c),) for c in cases]:
+            if existing and capacities is not None:
+                # Only placement and engine limits may change on a LAN retry.
+                for (raw,), base in zip(existing, cases):
+                    actual = json.loads(raw)
+                    actual.update({k: base[k] for k in ("target", "threads", "hash_mib")})
+                    if encode(actual) != encode(base):
+                        raise ValueError("Different experiment")
+                if len(existing) != len(cases):
+                    raise ValueError("Different job count")
+            elif existing and existing != [(encode(c),) for c in cases]:
                 raise ValueError("Different experiment. Choose a new database.")
             if not existing:
                 db.executemany("INSERT INTO jobs(id,payload) VALUES (?,?)",
@@ -61,21 +72,31 @@ class Queue:
                     return {"state": "done"}
                 constraint = ""
                 params = (now,)
-                if self.pinned:
+                if self.capacities is not None:
+                    busy, = db.execute("""SELECT count(*) FROM jobs WHERE worker=?
+                        AND deadline>? AND result IS NULL""", (worker, now)).fetchone()
+                    if busy >= self.capacities.get(worker, 0):
+                        return {"state": "wait"}
+                elif self.pinned:
                     if db.execute("SELECT 1 FROM jobs WHERE worker=? AND deadline>? AND result IS NULL",
                                   (worker, now)).fetchone():
                         return {"state": "wait"}
                     constraint = " AND json_extract(CAST(payload AS TEXT),'$.target')=?"
                     params += (worker,)
                 row = db.execute("SELECT id,payload FROM jobs WHERE result IS NULL AND deadline<=?"
-                                 + constraint + " ORDER BY attempts,rowid LIMIT 1", params).fetchone()
+                                 + constraint + (" ORDER BY attempts DESC,rowid LIMIT 1" if self.capacities is not None
+                                                 else " ORDER BY attempts,rowid LIMIT 1"), params).fetchone()
                 if not row:
                     pending = db.execute("SELECT 1 FROM jobs WHERE result IS NULL LIMIT 1")
                     return {"state": "wait" if pending.fetchone() else "done"}
                 ticket = secrets.token_hex(16)
                 db.execute("""UPDATE jobs SET worker=?,ticket=?,deadline=?,attempts=attempts+1
                               WHERE id=?""", (worker, ticket, now + LEASE, row[0]))
-                return {"state": "run", "ticket": ticket, "case": json.loads(row[1])}
+                case = json.loads(row[1])
+                if self.capacities is not None:
+                    case.update(self.profiles[worker], target=worker)
+                    db.execute("UPDATE jobs SET payload=? WHERE id=?", (encode(case), row[0]))
+                return {"state": "run", "ticket": ticket, "case": case}
             if action in ("renew", "finish"):
                 key = data["id"], data["ticket"]
                 where = " WHERE id=? AND ticket=? AND deadline>? AND result IS NULL"

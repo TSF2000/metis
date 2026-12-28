@@ -33,6 +33,24 @@ class Tests(unittest.TestCase):
         self.assertRaises(ValueError, c.Queue, self.path, [dict(id='other')])
         self.assertRaises(ValueError, c.Queue, self.path, cases*2)
 
+    def test_dynamic_capacity_retry_and_resume(self):
+        cases = [dict(id=str(i), target="mac", threads=1, hash_mib=64, guard=False)
+                 for i in range(3)]
+        q = c.Queue(self.path, cases, capacities={"mac": 2, "desktop": 1})
+        q.profiles = {"mac": dict(threads=2, hash_mib=128),
+                      "desktop": dict(threads=4, hash_mib=256)}
+        first = q.run("claim", dict(worker="mac"), 1)
+        q.run("claim", dict(worker="mac"), 2)
+        self.assertEqual(q.run("claim", dict(worker="mac"), 3)["state"], "wait")
+        retry = q.run("claim", dict(worker="desktop"), 61)
+        self.assertEqual(retry["case"], dict(cases[0], target="desktop", threads=4, hash_mib=256))
+        self.assertFalse(q.run("renew", dict(id="0", ticket=first["ticket"]), 62)["ok"])
+        restored = c.Queue(self.path, cases, capacities={})
+        self.assertEqual(restored.run("status", {}, 62)["counts"]["retries"], 1)
+        for changed in (cases[:-1], [dict(cases[0], guard=0), *cases[1:]]):
+            with self.assertRaises(ValueError):
+                c.Queue(self.path, changed, capacities={})
+
     def test_local(self):
         cases = [dict(id=str(i), kind='demo') for i in range(6)]
         with c.ThreadingHTTPServer(('127.0.0.1', 0), c.Handler) as server:
