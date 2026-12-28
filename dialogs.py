@@ -72,6 +72,7 @@ class Settings(Dialog):
         self.ponder = tk.BooleanVar(self, bool(game.ponder_preference))
         self.limit = tk.StringVar(self, str(max(0, game.ponder_preference or 30)))
         self.dynamic = tk.BooleanVar(self, game.dynamic)
+        self.dual = tk.BooleanVar(self, game.dual)
         self.pace = tk.StringVar(self, "clock" if game.clock else "quick" if game.quick
                                  else "fixed" if game.seconds else "normal")
         self.base = tk.StringVar(self, str(game.clock.base // 1000 if game.clock else 300))
@@ -99,6 +100,7 @@ class Settings(Dialog):
         self.cap_field.pack(side="right", ipady=4)
         label(bar, "上限（秒）").pack(side="right")
         label(self, "1–600 秒，0 表示不限时。到时保留预测结果。").pack(anchor="w")
+        toggle(row(self, 1), "双引擎增强实战 · Stockfish 19 + Lc0 BT4 (GPU)", self.dual)
         label(self, "思考节奏  /  所有档位", True).pack(anchor="w", pady=(14, 2))
         bar = row(self)
         self.time_field = entry(bar, self.seconds)
@@ -145,6 +147,7 @@ class Settings(Dialog):
         self.threads.set(self.profile.threads)
         self.memory.set(self.profile.hash_mib)
         self.ponder.set(self.profile.ponder)
+        self.dual.set(False)
         self.limit.set("30")
         self.sync()
         self.error.set("")
@@ -170,7 +173,7 @@ class Settings(Dialog):
             self.error.set(str(exc))
             return
         self.done((values, cap if cap or not self.ponder.get() else -1, seconds,
-                   self.pace.get() == "quick", clock, self.dynamic.get()))
+                   self.pace.get() == "quick", clock, self.dynamic.get(), self.dual.get()))
 
 
 class Editor(Dialog):

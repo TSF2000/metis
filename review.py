@@ -6,6 +6,8 @@ import tkinter as tk
 from board import BG, PANEL, MINT, INK, DARK, FONT, button, sprites, draw_board
 from fen import pieces
 import history
+from opinions import Opinions, Request
+from score_cache import ScoreCache
 from scoring import Analysis, FAST, DEEP
 
 
@@ -17,6 +19,7 @@ class Review(tk.Toplevel):
         self.replay = None
         self.index = 0
         self.job = self.timer = None
+        self.worker = self.request = self.opinion_timer = self.opinion = None
         self.cache = {}
         self.grades = {}
         self.size = min(76, (root.winfo_screenheight()-214)//8,
@@ -84,8 +87,69 @@ class Review(tk.Toplevel):
             w.pack(side="left", fill="x", expand=True, padx=1)
         self.progress = tk.Label(side, bg=BG, fg=MINT, anchor="w", font=(FONT, 9))
         self.progress.pack(fill="x", pady=(4, 0))
+        compare = tk.Frame(side, bg=PANEL)
+        compare.pack(fill="x", pady=(5, 0))
+        self.ask = button(compare, "对比本手", self.compare)
+        self.ask.pack(side="left")
+        self.verdict = tk.Label(compare, bg=PANEL, fg=INK, anchor="w", justify="left",
+                                font=(FONT, 9), height=2)
+        self.verdict.pack(side="left", padx=6)
         self.bind("<Escape>", lambda e: self.destroy())
         self.refresh()
+
+    def reset_opinion(self):
+        if self.request:
+            self.request.cancel.set()
+            self.request = None
+        if self.opinion_timer is not None:
+            self.after_cancel(self.opinion_timer)
+            self.opinion_timer = None
+        self.opinion = None
+
+    def compare(self):
+        if self.request:
+            self.reset_opinion()
+        elif self.replay and self.index:
+            if not self.worker:
+                self.worker = Opinions()
+                self.worker.start()
+            grade = self.grades.get(self.index)
+            self.request = Request(self.replay, self.index, grade.best.move if grade else "")
+            self.worker.pending.put(self.request)
+            self.poll_opinion()
+        self.display_opinion()
+
+    def poll_opinion(self):
+        self.opinion_timer = None
+        try:
+            self.opinion = self.request.result.get_nowait()
+        except Empty:
+            self.opinion_timer = self.after(80, self.poll_opinion)
+            return
+        self.request = None
+        self.display_opinion()
+
+    def display_opinion(self):
+        enabled = self.replay and self.index
+        self.ask.config(text="停止对比" if self.request else "对比本手",
+                        state="normal" if enabled else "disabled")
+        text = "Stockfish 19 与 Lc0 BT4\n" + ("比较落子前的首选" if enabled else "请先选择一手棋")
+        color = INK
+        if self.request:
+            text = "正在比较落子前的首选…\n首次加载 BT4 可能较慢"
+        elif self.opinion:
+            best, move, error = self.opinion
+            grade = self.grades.get(self.index)
+            if grade:
+                best = grade.best.move
+            if error:
+                text = error + "\n仍可使用原评分功能"
+                color = "#ffac95"
+            else:
+                color = MINT if best == move else "#edc573"
+                text = f"Stockfish 19  {best}    Lc0 BT4  {move}\n"
+                text += "落子前 · 首选一致" if best == move else "落子前 · 首选有分歧"
+        self.verdict.config(text=text, fg=color)
 
     def cancel_job(self):
         if self.timer is not None:
@@ -96,6 +160,9 @@ class Review(tk.Toplevel):
             self.job = None
 
     def destroy(self):
+        self.reset_opinion()
+        if self.worker:
+            self.worker.pending.put(None)
         self.cancel_job()
         super().destroy()
 
@@ -110,7 +177,7 @@ class Review(tk.Toplevel):
     def start(self, plies, nodes):
         if self.job or not plies:
             return
-        self.job = Analysis(self.replay, plies, nodes)
+        self.job = Analysis(self.replay, plies, nodes, self.store)
         self.job.start()
         self.poll()
 
@@ -161,6 +228,7 @@ class Review(tk.Toplevel):
             self.show(next((i for i in issues if i > self.index), issues[0]))
 
     def update_scores(self):
+        self.display_opinion()
         total = len(self.replay.moves)
         count = len(self.grades)
         first_is_human = self.replay.start.split()[1] == self.replay.human
@@ -177,7 +245,10 @@ class Review(tk.Toplevel):
             prefix = "已评分" if count else "快速 2.5 万 / 加深 25 万"
             self.run.config(text="继续评分" if 0 < count < total else "整局评分",
                             state="normal" if count < total else "disabled")
-        self.progress.config(text=f"{prefix}   {count}/{total}   ·   标记  我方 {own}  对手 {flagged-own}", fg=MINT)
+        if self.store.failed:
+            prefix = "缓存不可用·仅内存"
+        self.progress.config(text=f"{prefix}   {count}/{total}   ·   标记  我方 {own}  对手 {flagged-own}",
+                             fg="#ffac95" if self.store.failed else MINT)
         grade = self.grades.get(self.index)
         if not grade:
             self.detail.config(text="选择着法查看评分，或点「整局评分」分析双方。\n"
@@ -191,6 +262,7 @@ class Review(tk.Toplevel):
                            "落子方视角   ·   正值有利，M+ 将杀对手，M− 被将杀")
 
     def clear(self, message):
+        self.reset_opinion()
         self.cancel_job()
         self.grades = {}
         self.run.config(text="整局评分")
@@ -199,6 +271,7 @@ class Review(tk.Toplevel):
         self.detail.config(text="")
         self.progress.config(text="")
         self.replay = None
+        self.display_opinion()
         self.canvas.delete("all")
         self.moves.delete(0, "end")
         self.status.config(text=message)
@@ -232,7 +305,11 @@ class Review(tk.Toplevel):
             self.replay = history.load(self.path, self.rows[i][0])
         except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
             return
-        self.grades = self.cache.setdefault(self.rows[i][0], {})
+        self.store = ScoreCache(self.path.with_name("review_scores.sqlite3"), self.replay)
+        self.grades = self.cache.setdefault(self.store.key, {})
+        for ply, grade in self.store.load().items():
+            if ply not in self.grades or self.grades[ply].nodes <= grade.nodes:
+                self.grades[ply] = grade
         self.labels = list(self.replay.labels())
         for j in range(len(self.labels)):
             self.moves.insert("end", self.row_text(j))
@@ -243,6 +320,8 @@ class Review(tk.Toplevel):
         game = self.replay
         if not game or not 0 <= i <= len(game.moves):
             return
+        if self.index != i:
+            self.reset_opinion()
         self.index = i
         self.update_scores()
         self.moves.selection_clear(0, "end")

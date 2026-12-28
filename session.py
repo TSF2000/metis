@@ -28,6 +28,9 @@ def load(path):
         raise ValueError("存档档位或执棋方无效")
     if seconds is not None and (type(seconds) is not int or not 1 <= seconds <= 300):
         raise ValueError("存档思考时间无效")
+    dual = data.get("dual", False)
+    if type(dual) is not bool:
+        raise ValueError("存档双引擎设置无效")
     dynamic = data.get("dynamic", False)
     if type(dynamic) is not bool:
         raise ValueError("存档动态加时设置无效")
@@ -68,12 +71,12 @@ def load(path):
         clock = Clock(base, inc, tuple(raw["remaining"]), tuple(map(tuple, history)))
     paused = bool(clock or moves or start != START or human == "b" or data["paused"])
     return Game(mode, human, seconds, tuple(moves), paused=paused, prediction=prediction,
-                start=start, dynamic=dynamic, quick=quick, clock=clock, resources=limits.get(mode),
+                start=start, dynamic=dynamic, dual=dual, quick=quick, clock=clock, resources=limits.get(mode),
                 ponder_limit=caps.get(mode)), limits, caps
 
 
 def save(path, game, limits, caps):
-    data = dict(version=1, dynamic=game.dynamic, quick=game.quick, mode=game.mode, human=game.human, seconds=game.seconds,
+    data = dict(version=1, dynamic=game.dynamic, dual=game.dual, quick=game.quick, mode=game.mode, human=game.human, seconds=game.seconds,
                 limits=limits, caps=caps, moves=game.moves, prediction=game.prediction,
                 start=game.start, paused=game.paused, clock=asdict(game.clock) if game.clock else None)
     path.parent.mkdir(parents=True, exist_ok=True)

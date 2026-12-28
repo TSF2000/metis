@@ -202,6 +202,12 @@ def smoke():
         view.deep.invoke()
         wait(lambda: view.job is None)
         assert view.grades[1].nodes == 250_000
+        view.destroy()
+        app.browse.invoke()
+        view = app.review
+        view.withdraw()
+        assert view.grades[1].nodes == 250_000 and view.job is None
+        assert str(view.run["state"]) == "disabled"
         view.select(1)
         view.run.invoke()
         view.run.invoke()
@@ -234,8 +240,17 @@ def smoke():
         finally:
             engine.close()
         view.refresh()
+        view.show(2)
+        view.deep.invoke()
+        wait(lambda: view.job is None)
+        view.destroy()
+        app.browse.invoke()
+        view = app.review
+        view.withdraw()
+        assert list(view.grades) == [2] and view.run["text"] == "继续评分"
         view.run.invoke()
         wait(lambda: view.job is None)
+        assert len(view.grades) == 4 and view.grades[2].nodes == 250_000
         view.show(2)
         view.jump.invoke()
         assert view.index == 3 and "遭遇将杀" in view.detail["text"]

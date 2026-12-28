@@ -5,8 +5,10 @@ from queue import Empty, Queue
 from threading import Event, Thread
 import time
 
+from metis_priority import foreground
 from match import Engine
 
+LIMITS = (1, 64)
 FAST = 25_000
 DEEP = 250_000
 
@@ -111,20 +113,24 @@ def evaluate(engine, game, ply, nodes, cancel):
 
 class Analysis(Thread):
     """Each job owns its queue so a late result cannot reach a different game."""
-    def __init__(self, game, plies, nodes):
+    def __init__(self, game, plies, nodes, cache=None):
         super().__init__()
         self.game, self.plies, self.nodes = game, plies, nodes
+        self.cache = cache
         self.cancel = Event()
         self.results = Queue()
         self.error = ""
 
+    @foreground()
     def run(self):
         try:
-            with closing(Engine("daily", (1, 64), False)) as engine:
+            with closing(Engine("daily", LIMITS, False)) as engine:
                 for ply in self.plies:
                     if self.cancel.is_set():
                         break
                     grade = evaluate(engine, self.game, ply, self.nodes, self.cancel)
+                    if self.cache is not None:
+                        self.cache.save(ply, grade)
                     self.results.put((ply, grade))
         except Cancelled:
             pass

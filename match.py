@@ -1,4 +1,5 @@
 """Single-owner UCI session. Tk submits immutable game snapshots."""
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from queue import Queue, Empty
 from threading import Thread
@@ -11,6 +12,8 @@ import time
 
 from analyze import ENGINE, MODES, DEFAULT_MODE, engine_options, check_resources
 from fen import START, pieces, validate_fen
+from metis_priority import foreground
+from dual import Assistant, allowance
 
 
 TRIAL = (800, 1600, 2800, 3600, 4200, 5000)
@@ -119,6 +122,7 @@ class Game:
     quick: bool = False
     clock: Clock | None = None
     dynamic: bool = False
+    dual: bool = False
 
     @property
     def ponder_seconds(self):
@@ -229,6 +233,8 @@ class Engine:
         line = self.lines.get(timeout=timeout)
         if line is None:
             raise RuntimeError("引擎已退出")
+        if line.startswith("info depth ") and getattr(self, "on_info", None):
+            self.on_info(line)
         return line
 
     def until(self, prefix, timeout=20):
@@ -344,24 +350,31 @@ class Player(Thread):
     def __init__(self):
         super().__init__()
         self.requests = Queue()
+        self.priority = ExitStack()
         self.events = Queue()
         self.engine = None
         self.predicted = None
         self.book = None
         self.book_path = os.getenv("METIS_BOOK")
         self.table_path = os.getenv("METIS_SYZYGY")
+        self.gpu = None
         self.force_revision = None
         self.current = None
         self.cached = None
         self.suspended = None
 
     def reset(self):
+        self.sync_gpu(False)
         if self.engine:
             self.engine.close()
             self.engine = None
         self.predicted = self.cached = self.suspended = None
 
     def emit(self, kind, *data):
+        if kind == "board":
+            game, _, result, _ = data
+            if game.paused or result:
+                self.priority.close()
         self.events.put((self.revision, kind, *data))
 
     def run(self):
@@ -380,6 +393,12 @@ class Player(Thread):
                     if request is None:
                         return
                     self.revision, self.current, new = request
+                    # Overlap handles so a new move never opens a scheduling gap.
+                    previous = self.priority.pop_all()
+                    try:
+                        self.priority.enter_context(foreground())
+                    finally:
+                        previous.close()
                     retried = False
                     self.handle(self.current, new)
                 except Exception as exc:
@@ -394,9 +413,13 @@ class Player(Thread):
                         except Exception as retry_error:
                             self.reset()
                             exc = retry_error
+                    self.priority.close()
                     self.emit("error", str(exc))
         finally:
-            self.reset()
+            try:
+                self.reset()
+            finally:
+                self.priority.close()
 
     def info(self, line):
         if line.startswith("info depth ") and " nps " in line:
@@ -407,6 +430,9 @@ class Player(Thread):
                       metric("hashfull"), metric("time"))
 
     def idle(self):
+        if self.gpu and self.gpu_status() != self.gpu_state:
+            self.gpu_state = self.gpu_status()
+            self.emit("dual", *self.gpu_state)
         engine = self.engine
         if not engine:
             return
@@ -477,7 +503,26 @@ class Player(Thread):
             game = replace(game, previous=replay.previous)
         return game
 
-    def bestmove(self, budget, hit, cached):
+    def gpu_status(self):
+        if self.gpu.error:
+            return self.gpu.error + " · 仅 Stockfish", True
+        if self.gpu.ready.is_set():
+            return "双引擎 · GPU 已就绪", False
+        return "双引擎 · 正在加载 BT4", False
+
+    def sync_gpu(self, enabled):
+        if not enabled:
+            if self.gpu:
+                self.gpu.close()
+                self.gpu = None
+            return
+        if not self.gpu:
+            self.gpu = Assistant()
+            self.gpu.start()
+        self.gpu_state = self.gpu_status()
+        self.emit("dual", *self.gpu_state)
+
+    def bestmove(self, pos, budget, hit, cached):
         engine = self.engine
         started = time.monotonic()
         if self.current.clock:
@@ -486,20 +531,84 @@ class Player(Thread):
             engine.send("ponderhit")
         else:
             if cached:
-                # If the cap was shorter than the target, keep the warm hash
-                # and spend the remaining budget on the confirmed position.
                 budget -= self.current.ponder_seconds * 1000
                 if budget <= 0:
+                    if self.gpu:
+                        self.emit("dual", "预判已完成 · 沿用 Stockfish", False)
                     return cached
             engine.search(budget)
         deadline = started + budget/1000 + (0 if self.current.clock else 10)
+        if not self.gpu or self.gpu.error:
+            return self.wait_move(deadline)
+        window = allowance(self.current, pos.side, budget)
+        if window < 250:
+            self.emit("dual", "余时较短 · 仅 Stockfish", True)
+            return self.wait_move(deadline)
+        vote = self.gpu.request(self.current, started + window * .00060)
+        self.emit("dual", "双引擎 · 并行搜索" if self.gpu.ready.is_set() else
+                  "Stockfish 搜索中 · BT4 加载中", False)
+        try:
+            return self.compare_moves(pos, vote, started, window, deadline)
+        finally:
+            vote.cancel.set()
+
+    def compare_moves(self, pos, vote, started, window, deadline):
+        # Keep the original search running unless a legal alternative is ready.
+        # Native clock allocation is never interrupted to make room for a vote.
+        cutoff = started + window * .00072
+        end = started + window / 1000
+        def split(pv):
+            return (not self.current.clock and pv and vote.move in pos.legal
+                    and vote.move != pv and cutoff <= time.monotonic() < end - .08)
+
+        first = self.wait_move(deadline, split)
+        if not first or not self.requests.empty():
+            return None
+        fields = first.split()
+        if len(fields) < 2 or fields[1] not in pos.legal:
+            raise RuntimeError("Stockfish 返回无效着法")
+        best = fields[1]
+        other = vote.move
+        if self.force_revision == self.revision:
+            self.emit("dual", "立即走棋 · Stockfish", False)
+        elif other not in pos.legal:
+            why = self.gpu.error or ("GPU 着法无效" if other else "GPU 未及时返回")
+            self.emit("dual", why + " · 仅 Stockfish", True)
+        elif best == other:
+            self.emit("dual", f"双引擎一致 · {best}", False)
+        else:
+            left = min(int((end - time.monotonic()) * 1000) - 10, window // 3)
+            if left < 70 or self.mate_seen:
+                self.emit("dual", f"BT4 {other} · 沿用 Stockfish {best}", False)
+                return first
+            self.emit("dual", f"复核中 · SF {best} / BT4 {other}", False)
+            self.engine.send(f"go movetime {left} searchmoves {best} {other}")
+            self.engine.active = True
+            second = self.wait_move(end, stop_on_timeout=True)
+            if not second:
+                return None
+            fields = second.split()
+            chosen = fields[1] if len(fields) > 1 else ""
+            if (chosen not in (best, other) or self.force_revision == self.revision
+                    or time.monotonic() >= end):
+                second, chosen = first, best
+            self.emit("dual", f"SF {best} / BT4 {other} · 复核选 {chosen}", False)
+            return second
+        return first
+
+    def wait_move(self, deadline, split=None, stop_on_timeout=False):
+        engine = self.engine
+        pv = ""
+        self.mate_seen = False
         while self.requests.empty():
             if self.force_revision == self.revision:
                 return engine.stop()
             if time.monotonic() > deadline:
-                if self.current.clock:
+                if self.current.clock or stop_on_timeout:
                     return engine.stop()
                 raise TimeoutError("搜索超时")
+            if split and not self.mate_seen and split(pv):
+                return engine.stop()
             try:
                 line = engine.line(max(0, min(.015, deadline - time.monotonic())))
             except Empty:
@@ -507,7 +616,11 @@ class Player(Thread):
             if line.startswith("bestmove "):
                 engine.active = False
                 return line
+            if split and line.startswith("info depth ") and " pv " in line:
+                pv = line.partition(" pv ")[2].split()[0]
+                self.mate_seen |= " score mate " in line
             self.info(line)
+
 
     def handle(self, game, new):
         # Only carry a stopped, fully budgeted reply over an exact pause/resume.
@@ -530,6 +643,7 @@ class Player(Thread):
             pos = self.engine.position(game.moves, game.start)
         self.current = game
         result = pos.result(game.previous) or (game.clock.result if game.clock else "")
+        self.sync_gpu(game.dual and not game.paused and not result)
         if not result and not game.paused and pos.side != game.human:
             forced = len(pos.legal) == 1
             book_move = self.book_move(game, pos)
@@ -540,13 +654,14 @@ class Player(Thread):
             else:
                 budget = game.clock.search_ms(pos.side) if game.clock else game.budget_ms(pos)
                 started = time.monotonic()
-                line = self.bestmove(budget, hit, cached)
+                line = self.bestmove(pos, budget, hit, cached)
                 elapsed = round((time.monotonic() - started) * 1000)
                 if not line or not self.requests.empty():
                     return
                 fields = line.split()
                 game = game.play(pos, fields[1], elapsed)
                 if game.clock and game.clock.result:
+                    self.sync_gpu(False)
                     self.emit("board", game, pos, game.clock.result, "idle")
                     return
                 if fields[2:3] == ["ponder"]:
@@ -554,5 +669,7 @@ class Player(Thread):
             self.current = game
             pos = self.engine.position(game.moves, game.start)
             result = pos.result(game.previous)
+        if result:
+            self.sync_gpu(False)
         state = self.human_turn(game, pos, result)
         self.emit("board", game, pos, result, state)

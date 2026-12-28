@@ -73,8 +73,8 @@ class App:
 
         header = tk.Frame(side, bg=BG)
         header.pack(fill="x", pady=(0, 2))
-        tk.Label(header, text="STOCKFISH  /  19", bg=BG, fg=MINT,
-                 font=(FONT, 10, "bold")).pack(side="left")
+        self.brand = tk.Label(header, bg=BG, fg=MINT, font=(FONT, 10, "bold"))
+        self.brand.pack(side="left")
         self.browse = button(header, "对局历史", self.open_history)
         self.archive = button(header, "保存本局", self.save_game)
         self.browse.pack(side="right")
@@ -184,7 +184,10 @@ class App:
         hint = f"{cap} 秒" if cap > 0 else "不限" if cap else "关"
         self.profile.config(text=f"{threads} 线程   /   {memory} MiB   /   预判 {hint}",
                             fg=MINT if game.resources or game.ponder_limit is not None else MUTED)
-        self.origin.config(text="标准开局" if game.start == START else "自定义棋局 · 重新开局可重试")
+        self.brand.config(text="SF 19 + BT4" if game.dual else "STOCKFISH  /  19")
+        self.origin.config(text="双引擎 · 准备中" if game.dual else
+                           "标准开局" if game.start == START else "自定义棋局 · 重新开局可重试",
+                           fg=MUTED)
         self.tools["undo"].config(state="normal" if game.undo_index is not None else "disabled")
         self.archive.config(state="disabled")
         self.tools["editor"].config(state="disabled")
@@ -199,7 +202,7 @@ class App:
     def restart(self, human, start=START):
         clock = self.game.clock
         self.submit(Game(self.game.mode, human, self.game.seconds, quick=self.game.quick, dynamic=self.game.dynamic, start=start,
-                         clock=Clock.fresh(clock.base, clock.inc) if clock else None,
+                         dual=self.game.dual, clock=Clock.fresh(clock.base, clock.inc) if clock else None,
                          resources=self.game.resources, ponder_limit=self.game.ponder_limit), True)
 
     def mode(self, key):
@@ -252,7 +255,7 @@ class App:
         self.dialog = None
         if values is None:
             return
-        limits, cap, seconds, quick, control, dynamic = values
+        limits, cap, seconds, quick, control, dynamic, dual = values
         clock = None
         if control:
             clock = self.game.clock
@@ -271,7 +274,8 @@ class App:
             else:
                 mapping[mode] = value
         game = replace(self.game, resources=self.overrides.get(mode),
-                       ponder_limit=self.caps.get(mode), seconds=seconds, quick=quick, clock=clock, dynamic=dynamic)
+                       ponder_limit=self.caps.get(mode), seconds=seconds, quick=quick, clock=clock,
+                       dynamic=dynamic, dual=dual)
         if game != self.game:
             self.submit(game)
 
@@ -306,6 +310,8 @@ class App:
                 self.controls["stop"].config(state="normal", text="重试")
             elif kind == "recovering":
                 self.status.config(text="正在重启引擎…")
+            elif kind == "dual":
+                self.origin.config(text=data[0], fg="#edc573" if data[1] else MINT)
             elif kind == "depth":
                 self.stats(data)
             elif kind == "capped":
@@ -333,6 +339,8 @@ class App:
         title = result or ("已暂停" if game.paused else "引擎思考中" if self.busy
                            else "轮到你 · 被将军" if pos.check else "轮到你走")
         self.status.config(text=title)
+        if game.dual and (game.paused or result):
+            self.origin.config(text="双引擎 · 已结束" if result else "双引擎 · 已暂停", fg=MUTED)
         hints = {"book": "开局库命中", "capped": "已保留预判结果", "idle": "点击或拖动棋子", "ponder": "正在后台预判",
                  "hit": "预判命中", "thinking": "正在搜索", "forced": "唯一合法走法"}
         self.detail.config(text="点击重新开局或回退" if result else
