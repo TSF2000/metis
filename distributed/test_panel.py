@@ -29,6 +29,9 @@ class PanelTests(unittest.TestCase):
                             return json.load(resp)
                     def claim(name):
                         return q.run("claim",dict(worker=name))
+                    with self.assertRaises(HTTPError) as early:
+                        api("/close", {})
+                    self.assertEqual(early.exception.code, 409)
                     job = claim("desktop")
                     stop = dict(scope="",paused=True)
                     with self.assertRaises(HTTPError) as error:

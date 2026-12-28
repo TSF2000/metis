@@ -15,12 +15,43 @@ article{background:white;border:1px solid #dfe6df;border-radius:15px;padding:22p
 .scroll{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:left;margin-top:14px}th,td{padding:12px 10px;border-top:1px solid #edf0ec}th{background:#f7f9f6;font-size:13px;color:#65776e;font-weight:500}td:last-child,th:last-child{text-align:right}td button{padding:4px 11px;font-size:13px}td:first-child{font-weight:600}td{max-width:250px;overflow:hidden;text-overflow:ellipsis}.off{background:#eef0ee;color:#65776e}.empty{text-align:center!important;padding:24px;font-weight:400!important;color:#62776c}
 footer{padding:0 0 30px}#error{background:#fbe6da;padding:12px;margin-top:14px}#hint{margin-top:12px}
 @media(max-width:760px){.grid{display:block}.title{align-items:start;flex-direction:column;gap:10px}article{padding:16px}nav small{display:none}.stats{gap:6px}.actions{gap:8px}h1{font-size:23px}}
+dialog{border:1px solid #ced9d2;border-radius:14px;color:inherit;padding:24px;width:min(420px,94%)}
+dialog::backdrop{background:#132e2866}dialog label{display:flex;justify-content:space-between;margin:14px 0}
+select{padding:6px;width:135px}dialog .actions,#rounds{margin-top:15px}
+#nodes td{max-width:none}#nodes small{display:block}#nodes button+button,#rounds button{margin-left:5px}
+#nodes td div+div{margin-top:5px}#nodes td:nth-child(4) button{color:#9a4129}
+.title .actions{flex-wrap:wrap}#stop,#exit{color:#943a26;border-color:#e7bbaa}#stop:hover,#exit:hover{background:#fff0e9}
+#notice{padding:12px 16px;background:#fff4d9;border-radius:8px;margin-bottom:16px;color:#724413}
+#watch{display:grid;grid-template-columns:minmax(230px,340px) 1fr;gap:28px;align-items:center}
+#board{display:grid;grid-template-columns:repeat(8,1fr);border-radius:7px;overflow:hidden;aspect-ratio:1}
+#board span{display:grid;place-items:center;background:#e6ebd7;color:#182721;font:clamp(20px,3.2vw,36px)/1 "Segoe UI Symbol",serif}
+#board .dark{background:#77a18d}#board .lightpiece{color:white;text-shadow:0 1px 3px #000,1px 0 2px #333}
+#board .last{background:#eac46a}#watch p,#watch h2{margin:10px 0}
+#clocks{font-size:22px;font-weight:600}#moves,#log{max-height:145px;overflow:auto;word-break:break-word}
+#log{margin-top:12px;font:13px/1.9 Consolas,monospace}
+#taskTabs{display:flex;flex-wrap:wrap;gap:6px;max-height:94px;overflow:auto}
+#taskTabs button{padding:5px 10px}#taskTabs button.chosen{background:#12664d;color:white}
+#setup input[type=number]{width:120px}#choices label{margin:4px 0;justify-content:start;gap:6px;font:13px/1.8 Consolas,monospace}
+#banner{margin-bottom:16px}#banner:not([hidden]){display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#eta{margin-right:auto}#history td{max-width:none}
+body.night{background:#101b1a;color:#d8ebe3;color-scheme:dark}
+.night article,.night dialog,.night button,.night a{background:#1b2b28;color:#e1efe9;border-color:#38554f}
+.night th,.night button:hover,.night a:hover{background:#253c36;color:#cde0d8}
+.night small,.night footer,.night .muted{color:#a6bfb7}.night td,.night th{border-color:#344742}
+.night #stop,.night #exit{color:#ffad97}.night #stop:hover,.night #exit:hover{background:#592c22}
+.night .track{background:#3a514b}.night #chart{background:none}.night #error{color:#732713}
+@media(max-width:740px){#watch{grid-template-columns:1fr}#board span{font-size:8vw}}
 </style>
 <header><nav><div class="cell"><b>♞</b><strong>Metis</strong><small>分布式测试</small></div><div class="cell"><small id="sync">同步中</small><span>模拟实验</span></div></nav></header>
 <main>
 <div id="error" role="alert" hidden></div>
 <div class="row title"><div class="actions"><h1>测试总览</h1><span class="tag" id="state">读取中</span></div>
-<div class="actions"><a href="/results.json" download>导出结果 ↓</a><button id="toggle" disabled>暂停调度</button></div></div>
+<div class="actions"><a href="/results.json" download>导出结果 ↓</a><button id="stop" hidden>停止本轮</button><button id="exit" hidden>停止并退出</button><button id="toggle" disabled>暂停调度</button></div></div>
+<div id="banner" hidden><b id="config"></b><span class="muted" id="eta"></span><button id="custom">配置新一轮</button><button id="theme">深色模式</button></div>
+<div id="notice" hidden role="status"></div>
+<article id="final" hidden>
+<div class="row"><h2>实战结果 · 原生方视角</h2><span class="tag">已保存</span></div>
+<p id="score"></p><p id="flags" class="muted"></p><div id="rounds" hidden></div></article>
 <div class="grid">
 <article><div class="row"><h2>任务进度</h2><small id="fraction"></small></div>
 <div class="number" id="percent">—</div><div class="track"><i id="doneBar"></i><i id="activeBar"></i></div>
@@ -32,7 +63,36 @@ footer{padding:0 0 30px}#error{background:#fbe6da;padding:12px;margin-top:14px}#
 <article><div class="row"><h2>计算节点</h2><small id="count"></small></div>
 <div class="scroll"><table><thead><tr><th>节点名称</th><th>联系状态</th><th>最近联系</th><th>执行中</th><th>已完成</th><th>调度控制</th></tr></thead><tbody id="nodes"></tbody></table></div>
 <p class="muted" id="hint">暂停后不再派发新任务，已领取的任务继续执行。</p></article>
+<article id="viewer" hidden><div id="watch">
+<div id="board" aria-label="实时棋盘，白方在下"></div>
+<div><div id="taskTabs"></div><h2 id="gameTitle"></h2><p id="clocks"></p><p id="search"></p><p class="muted" id="saved"></p><div id="moves" class="muted"></div></div>
+</div></article>
+<section id="audit" hidden>
+<article><h2>运行日志</h2><div id="log"></div></article>
+<article><div class="row"><h2>历史测试 · 原生方</h2><small>最近 30 轮 · 胜率和超时率按已结束局统计</small></div>
+<div class="scroll"><table><thead><tr><th>目录 / 棋钟</th><th>换色对数</th><th>胜 / 和 / 负</th><th>胜率</th><th>原生方超时率</th><th>节点 · 完成对数 / 胜率</th></tr></thead><tbody id="history"></tbody></table></div></article>
+</section>
 <article><div class="row"><h2>最近完成</h2><small>最多显示 12 条</small></div>
 <div class="scroll"><table><thead><tr><th>任务编号</th><th>计算节点</th><th>领取次数</th><th>完成时间</th></tr></thead><tbody id="recent"></tbody></table></div></article>
 <footer>本机数据库 · 每 3 秒刷新 · 最近 60 秒内联系过的节点标为活跃。任务全部完成后节点自动退出。面板不检测调度进程是否存活。</footer>
+<dialog id="setup"><form method="dialog">
+<h2>配置新一轮</h2>
+<label>预设<select id="preset"><option>快速测试</option><option>标准测试</option><option>正式测试</option><option>600+0 换色对照</option></select></label>
+<label>换色对数（每对两局）<input type="number" id="pairs" required min="1" max="100"></label>
+<label>每方初始秒数<input type="number" id="base" required min="3" max="1800"></label>
+<label>每步加秒<input type="number" id="inc" required min="0" max="30"></label>
+<label>每局开局后最多半回合<input type="number" id="limit" required min="1" max="400"></label>
+<label>渐进方余时保护（搜索预算上限 5%，最低 1 ms，需新版节点）<input type="checkbox" id="guard"></label>
+<p>开局 · 按文件顺序循环选中的开局</p><div id="choices"></div>
+<p class="muted">新目录会立即开始调度。沿用各节点线程、Hash 和参与设置，修改请先在节点行点“资源”。旧轮次记录保留。</p>
+<div class="actions"><button value="start">启动新一轮</button><button value="cancel" formnovalidate>取消</button></div>
+</form></dialog>
+<dialog id="limits"><form method="dialog">
+<h2 id="device"></h2>
+<label>最多并行换色对数<select id="slots"></select></label>
+<label>每引擎线程上限<select id="threads"></select></label>
+<label>每引擎 Hash 上限（MiB）<select id="memory"></select></label>
+<p class="muted">按配对时检测到的资源限制实际用量。每对两个引擎轮流搜索，Hash 分别占用内存。运行中请先暂停领取，待空闲后修改。</p>
+<div class="actions"><button value="save">保存设置</button><button value="cancel">取消</button></div>
+</form></dialog>
 </main><script src="/panel.js"></script></html>

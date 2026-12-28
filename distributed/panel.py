@@ -59,7 +59,9 @@ class Panel(BaseHTTPRequestHandler):
                          "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
         self.send_header("Content-Length", str(len(content)))
         if self.path == "/results.json":
-            self.send_header("Content-Disposition", 'attachment; filename="demo-results.json"')
+            arena = hasattr(self.server, "session") or hasattr(self.server, "report_path")
+            name = "arena-results.json" if arena else "demo-results.json"
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
         self.end_headers()
         self.wfile.write(content)
 
@@ -67,7 +69,7 @@ class Panel(BaseHTTPRequestHandler):
         host = f"127.0.0.1:{self.server.server_port}"
         if self.headers.get("Host") != host:
             return self.send_error(403)
-        if self.command == "POST" and (self.path != "/pause" or
+        if self.command == "POST" and (self.path not in ("/pause", "/close", "/arena") or
                 self.headers.get("Origin") != "http://"+host or
                 self.headers.get_content_type() != "application/json"):
             return self.send_error(403)
@@ -79,20 +81,39 @@ class Panel(BaseHTTPRequestHandler):
             return self.reply(body,
                               "text/html" if file.endswith("html") else "text/javascript")
         try:
+            session = getattr(self.server, "session", None)
+            if session:
+                return self.arena(session)
+            if self.path == "/arena":
+                return self.send_error(404)
             with closing(sqlite3.connect(self.server.uri, uri=True, timeout=2)) as db, db:
                 if self.path == "/results.json":
                     result = [dict(case=json.loads(c), worker=w, attempts=a, result=json.loads(r))
                               for c,w,a,r in db.execute("""SELECT payload,worker,attempts,result
                               FROM jobs WHERE result IS NOT NULL ORDER BY rowid""")]
+                    if hasattr(self.server, "report_path"):
+                        from arena_progress import annotate
+                        result = annotate(self.server.report_path, result)
                 elif self.command == "POST":
                     size = int(self.headers.get("Content-Length", "0"))
                     if not 0 < size <= 4096:
                         raise ValueError()
                     self.connection.settimeout(4)
-                    pause(db, json.loads(self.rfile.read(size)))
+                    data = json.loads(self.rfile.read(size))
+                    final = getattr(self.server, "final_state", None)
+                    if self.path == "/close":
+                        if not final or not isinstance(data, dict) or data.get("close_id") != final["close_id"]:
+                            return self.send_error(409)
+                        self.reply(b'{"ok": true}')
+                        self.server.close_requested.set()
+                        return
+                    if final:
+                        return self.send_error(409)
+                    pause(db, data)
                     result = {"ok": True}
                 elif self.path == "/state":
                     result = snapshot(db, time.time())
+                    result.update(getattr(self.server, "final_state", {}))
                 else:
                     return self.send_error(404)
             self.reply(json.dumps(result).encode())
@@ -100,6 +121,39 @@ class Panel(BaseHTTPRequestHandler):
             self.send_error(400)
         except sqlite3.Error:
             self.send_error(503)
+
+    def arena(self, session):
+        if self.command == "GET":
+            with session.lock:
+                if self.path == "/state":
+                    result = session.state()
+                elif self.path == "/results.json":
+                    from arena_progress import annotate
+                    result = annotate(session.queue.path, session.queue.run("export", {}))
+                else:
+                    return self.send_error(404)
+        else:
+            if self.path not in ("/arena", "/close"):
+                return self.send_error(404)
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 4096:
+                raise ValueError()
+            self.connection.settimeout(4)
+            data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict):
+                raise ValueError()
+            with session.lock:
+                if self.path == "/close":
+                    if data.get("op") == "stop" and not session.final:
+                        session.control(data)
+                    elif not session.final or data.get("close_id") != session.final["close_id"]:
+                        return self.send_error(409)
+                    session.closing = True
+                    self.server.close_requested.set()
+                else:
+                    session.control(data)
+            result = {"ok": True}
+        self.reply(json.dumps(result).encode())
 
     do_GET = do_POST = handle_api
 
