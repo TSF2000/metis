@@ -7,6 +7,7 @@ import subprocess
 from threading import Thread
 import time
 
+from metis_priority import check_review, shutdown
 from fen import START, validate_fen
 
 EXE = Path(os.getenv("METIS_LC0") or "F:/Metis/lc0-0321/lc0.exe")
@@ -22,7 +23,8 @@ class Lc0:
             cwd=EXE.resolve().parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, text=True, encoding="utf8", errors="replace",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        Thread(target=self.read, daemon=True).start()
+        self.reader = Thread(target=self.read, daemon=True)
+        self.reader.start()
 
     def read(self):
         with self.process.stdout as stream:
@@ -33,12 +35,14 @@ class Lc0:
                 self.lines.put(None)
 
     def exchange(self, command, prefix, cancel, timeout):
+        check_review()
         if cancel.is_set():
             raise CancelledError
         print(command, file=self.process.stdin, flush=True)
         self.searching = prefix == "bestmove "
         deadline = time.monotonic() + timeout
         while not cancel.is_set():
+            check_review()
             left = deadline - time.monotonic()
             if left <= 0:
                 raise TimeoutError
@@ -61,15 +65,4 @@ class Lc0:
         return line.split()[1]
 
     def close(self):
-        p = self.process
-        try:
-            print("stop\nquit", file=p.stdin, flush=True)
-            p.wait(timeout=1)
-        except (OSError, subprocess.TimeoutExpired):
-            p.kill()
-            p.wait()
-        finally:
-            try:
-                p.stdin.close()
-            except OSError:
-                pass
+        shutdown(self.process, self.reader, 1)

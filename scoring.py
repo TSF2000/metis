@@ -1,11 +1,12 @@
 """On-demand review using a separate single-threaded Stockfish process."""
+from concurrent.futures import CancelledError
 from contextlib import closing
 from dataclasses import dataclass
 from queue import Empty, Queue
 from threading import Event, Thread
 import time
 
-from metis_priority import foreground
+from metis_priority import Preempted, check_review, reviewing
 from match import Engine
 
 LIMITS = (1, 64)
@@ -81,6 +82,7 @@ def search(engine, nodes, cancel, move=""):
     deadline = time.monotonic() + 60
     latest = None
     while not cancel.is_set():
+        check_review()
         if time.monotonic() >= deadline:
             raise TimeoutError("复盘搜索超时")
         try:
@@ -121,18 +123,24 @@ class Analysis(Thread):
         self.results = Queue()
         self.error = ""
 
-    @foreground()
     def run(self):
-        try:
-            with closing(Engine("daily", LIMITS, False)) as engine:
-                for ply in self.plies:
-                    if self.cancel.is_set():
-                        break
-                    grade = evaluate(engine, self.game, ply, self.nodes, self.cancel)
-                    if self.cache is not None:
-                        self.cache.save(ply, grade)
-                    self.results.put((ply, grade))
-        except Cancelled:
-            pass
-        except (RuntimeError, OSError, ValueError, IndexError) as exc:
-            self.error = str(exc)
+        remaining = iter(self.plies)
+        ply = next(remaining, None)
+        while not self.cancel.is_set():
+            try:
+                with reviewing(self.cancel), closing(Engine("daily", LIMITS, False)) as engine:
+                    while ply is not None and not self.cancel.is_set():
+                        check_review()
+                        grade = evaluate(engine, self.game, ply, self.nodes, self.cancel)
+                        if self.cache is not None:
+                            self.cache.save(ply, grade)
+                        self.results.put((ply, grade))
+                        ply = next(remaining, None)
+                return
+            except Preempted:
+                continue
+            except (Cancelled, CancelledError):
+                return
+            except (RuntimeError, OSError, ValueError, IndexError) as exc:
+                self.error = str(exc)
+                return

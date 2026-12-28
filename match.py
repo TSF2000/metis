@@ -12,7 +12,7 @@ import time
 
 from analyze import ENGINE, MODES, DEFAULT_MODE, engine_options, check_resources
 from fen import START, pieces, validate_fen
-from metis_priority import foreground
+from metis_priority import check_review, playing, shutdown
 from dual import Assistant, allowance
 
 
@@ -241,9 +241,13 @@ class Engine:
         deadline = time.monotonic() + timeout
         while True:
             try:
-                line = self.line(max(0, deadline-time.monotonic()))
+                check_review()
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError(f"引擎超时 {prefix}")
+                line = self.line(min(.1, left))
             except Empty:
-                raise TimeoutError(f"引擎超时 {prefix}") from None
+                continue
             if line.startswith(prefix):
                 return line
 
@@ -302,20 +306,7 @@ class Engine:
             return best
 
     def close(self):
-        p = self.process
-        try:
-            if p.poll() is None:
-                self.send("quit")
-                p.wait(timeout=4)
-        except (OSError, subprocess.TimeoutExpired):
-            p.kill()
-            p.wait()
-        self.reader.join()
-        p.stdout.close()
-        try:
-            p.stdin.close()
-        except BrokenPipeError:
-            pass  # The child exited while a command was buffered.
+        shutdown(self.process, self.reader, 4)
 
 
 def opening_book(path):
@@ -396,7 +387,7 @@ class Player(Thread):
                     # Overlap handles so a new move never opens a scheduling gap.
                     previous = self.priority.pop_all()
                     try:
-                        self.priority.enter_context(foreground())
+                        self.priority.enter_context(playing())
                     finally:
                         previous.close()
                     retried = False

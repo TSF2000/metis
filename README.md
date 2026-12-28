@@ -55,6 +55,8 @@ Click **整局评分** (analyze game), then **下一处失误** (next flagged mo
 
 Select a move and click **对比本手** to compare first choices before that move, including the preceding move history. Metis uses the current Stockfish 19 grade when available or searches 25,000 nodes separately. Lc0 BT4 targets 128 nodes with CUDA FP16. Disagreement does not affect grades, flags or live play.
 
+During active play, including the human turn, scoring and comparison release their engines. Pause or finish the game to resume pending review work. You can cancel while waiting.
+
 The model loads on demand. Changing moves or games or clicking **停止对比** discards pending results. Comparison engines exit after 60 seconds of inactivity or when review closes. Normal scoring remains available without Lc0. Set `METIS_LC0` and `METIS_BT4` to override the local executable and weights paths in [lc0_uci.py](lc0_uci.py).
 
 ## Try the position above

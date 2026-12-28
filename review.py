@@ -6,6 +6,7 @@ import tkinter as tk
 from board import BG, PANEL, MINT, INK, DARK, FONT, button, sprites, draw_board
 from fen import pieces
 import history
+from metis_priority import PLAY, present
 from opinions import Opinions, Request
 from score_cache import ScoreCache
 from scoring import Analysis, FAST, DEEP
@@ -124,6 +125,7 @@ class Review(tk.Toplevel):
         try:
             self.opinion = self.request.result.get_nowait()
         except Empty:
+            self.display_opinion()
             self.opinion_timer = self.after(80, self.poll_opinion)
             return
         self.request = None
@@ -136,7 +138,8 @@ class Review(tk.Toplevel):
         text = "Stockfish 19 与 Lc0 BT4\n" + ("比较落子前的首选" if enabled else "请先选择一手棋")
         color = INK
         if self.request:
-            text = "正在比较落子前的首选…\n首次加载 BT4 可能较慢"
+            text = ("实战优先 · 暂停或终局后继续" if present(PLAY) else
+                    "正在比较落子前的首选…\n首次加载 BT4 可能较慢")
         elif self.opinion:
             best, move, error = self.opinion
             grade = self.grades.get(self.index)
@@ -202,6 +205,8 @@ class Review(tk.Toplevel):
         else:
             self.timer = self.after(80, self.poll)
         self.update_scores()
+        if not done and present(PLAY):
+            self.progress.config(text="实战优先 · 暂停或终局后继续")
         if done and job.error:
             self.progress.config(text="评分失败，可重试 · " + job.error, fg="#ffac95")
         elif done and job.cancel.is_set():
