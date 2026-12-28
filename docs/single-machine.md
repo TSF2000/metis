@@ -4,7 +4,13 @@
 
 ## 当前断点
 
-**S1 至 S6 已完成。** 已交还开发资源，待机队列完成。协调心跳已暂停。
+**S1 至 S9 已完成。** 已交还开发资源，待机队列完成。协调心跳已暂停。
+
+## S7 引擎调度
+
+Play 在同一 Windows 会话持有实战信号，包括等待人走棋时。复盘评分与对比每约 100 ms 检查，遇到实战会关闭自己的进程，暂停或终局后重试未完成的手，等待中可取消。原 S6 前台信号继续使用。Stockfish 与 Lc0 共用退出与超时强制回收逻辑。仅在所属任务内复用，Play 按开关预热 BT4，对比按需加载，换棋谱重置 Stockfish。实战无需等待复盘退出，切换时可能短暂重叠。多个实战窗口之间不排队。
+
+桌面调度和评分回归见文末。F:/Metis/runs/s789-124407/idle.log 用标准起始局面做对比，首次 2.922 秒、复用 0.078 秒，空闲 60.234 秒两进程均退出，整卡显存采样 993 → 3787 → 993 MiB。重载 2.844 秒，模拟实战信号后 0.250 秒回收。未开新对局。
 
 ## S6 统一资源管理
 
@@ -15,7 +21,7 @@ F:/Metis/.venv/Scripts/python.exe -B research/standby.py probe
 F:/Metis/.venv/Scripts/python.exe -B research/standby.py status
 ~~~
 
-- **优先级**　同一 Windows 登录会话内，Play 对局期间（包括等人走棋）、主动评分、复盘对比期间发出前台信号。暂停、终局、关窗或任务结束时释放各自的信号。后台每约 0.1 秒检查一次，先停止工作进程，保留已落盘的结果。前台引擎线程最多等 1.5 秒。最后一个前台任务结束后，后台在原窗口内重新检查负载再续算，未完成的折从头开始。手动 claim、暂停文件或截止会终止本轮，需重新 arm。前台各功能之间不互相终止。
+- **优先级**　同一 Windows 登录会话内，Play 对局期间（包括等人走棋）、主动评分、复盘对比期间发出前台信号。暂停、终局、关窗或任务结束时释放各自的信号。后台每约 0.1 秒检查一次，先停止工作进程，保留已落盘的结果。前台引擎线程最多等 1.5 秒。最后一个前台任务结束后，后台在原窗口内重新检查负载再续算，未完成的折从头开始。手动 claim、暂停文件或截止会终止本轮，需重新 arm。S7 增加实战对复盘的抢占。
 - **启动**　CPU 使用率低于 40%、GPU 低于 20%、可用内存至少 4096 MiB、可用显存至少 2048 MiB。每次启动或恢复按空闲逻辑处理器和可用内存选 1–4 个 CPU 进程，另设一个 CUDA 进程。用 `--cpu-workers` 设置上限。NVML v2 单独报告驱动保留显存。监控初始化失败或采样报错会停止待机，错误写入令牌目录。
 - **运行**　每秒采样。CPU 使用率达到 95%、可用内存低于 2048 MiB、显存低于 1024 MiB、GPU 达到温度或功耗阈值时让出，约 3 秒后重新检查。GPU 利用率本身只作启动判断，避免训练触发自我中断。默认 `--max-temp 82`（°C），恢复需低于 77°C。`--max-watts 0` 默认关闭功耗限制，启用后恢复需低于阈值的 90%。这些是软件暂停条件，不修改显卡设定。后台进程使用 Windows Job Object，调度器意外退出时系统回收其子进程。
 - **验收**　2026-12-28 运行 `F:/Metis/.venv/Scripts/python.exe -B research/test_resources.py`，6 项通过。F:/Metis/runs/ 下 s6-86a5d1780b 使用真实 CUDA 小计算、两个 CPU 测试进程及模拟棋盘回调，Play 抢占一次 0.109 秒，暂停后恢复并可 claim。s6-aa1e6c540a 验证调度器被强制结束后回收。s6-be7c85164c 的 5 秒限时测试在截止后约 0.148 秒完成回收。阈值用模拟读数验证，没有人为升温或压满硬件。尚未实测自然额度刷新。
@@ -49,3 +55,45 @@ F:/Metis/runs/standby/robust-22731f327613b892/summary.json 汇总 1200 组复核
 - 在 E:/Projects/metis 使用 F:/Metis/.venv/Scripts/python.exe -B research/standby.py claim 撤销令牌并等待锁释放。后续仅在有新授权任务时使用 arm --reset <真实 Unix 秒> --remaining <剩余百分比>，先读额度，无法读取就不猜。只在当前窗口生效，程序不自行查询额度。开发优先，完成后 claim。F:/Metis/runs/standby/pause 空文件可禁止待机。
 - 默认延迟启动并检查源码静默、CPU 空闲超过 60%、GPU 负载低于 20%、显存可用至少 2048 MiB。启动后按令牌、暂停文件和刷新前 180 秒的截止点回收。--now 跳过等待期，仍检查负载。--max-seconds 只能缩短窗口。完成后跳过已有汇总，不空转。
 - 旧版待机验证中，GPU 负载采样为 42%，主动抢占回收五个工作进程，四秒限时测试在截止后约 0.19 秒让出。使用模拟时钟跨过预定截止点时，五个测试子进程全部终止。
+
+## S8 公开实验索引
+
+在仓库根目录用 F 盘研究解释器执行。只有 import 写入 F:/Metis/runs/experiments.sqlite3。固定清单涵盖 24 份公开报告，含待机汇总。首次新增 24，复导跳过 24。修改报告后再次导入会按来源路径更新，源文件消失会移除对应索引，同一实验编号对应不同文件路径或解析异常时回滚整批。不会修改报告或读取权重内容。
+
+~~~powershell
+$py = 'F:/Metis/.venv/Scripts/python.exe'
+& $py -B research/experiments.py import
+& $py -B research/experiments.py list robust
+& $py -B research/experiments.py show mlp-20261227-234841-043643 --prefix overall.mlp
+& $py -B research/experiments.py compare direct overall.risk.loss100
+~~~
+
+show 同时返回配置、模型路径、来源、报告 SHA256、进度和标量指标。进度仅表示已有报告及其中的条目数，robust 有 60 个 CPU、36 个 GPU 配置。列表形式的逐手记录留在原件。compare 对同系列同名指标逐报告等权汇总，须自行核查样本与预算。两份 direct 的 risk.loss100 都为 0.4972，不能当成独立重复试验。
+
+## S9 换色配对与统计
+
+在仓库根目录运行 `F:/Metis/.venv/Scripts/python.exe -B -X utf8 research/paired_eval.py`，默认打印 JSON。此次结果保存在 F:/Metis/runs/s789-124407/evaluation.json。程序核对 V2 清单与两个公开来源的 SHA256，复用 arena.validate_pair 检查开局、换色、时间、结果和限步。它不启动引擎，不重复走子合法性审计。不同来源分别报告，同组内拒绝重复开局、重复编号、时制混用和缺少换色局。settings 按线程、Hash MiB、预判、限步、余时保护排列。
+
+| 公开时制 | 完整配对 | 原生方胜 / 和 / 负 | 原生方得分率 | 渐进方超时 | 排除含超时的整对后 |
+|---|---:|---:|---:|---:|---|
+| 300+2 | 5 | 4 / 6 / 0 | 70% | 4 | 2 对全和 |
+| 600+0 | 5 | 3 / 7 / 0 | 65% | 3 | 2 对全和 |
+| 15+0 默认、保护各一对 | 0 | 四局均未完 | 无 | 0 | 无 |
+
+原生方得分按胜 1、和 0.5、负 0 计算，每对先取两局平均，再对开局等权平均。超时判负。任一局未完则整对不进入得分，但 all_games 中仍列出单局计数及耗时（含超时扣时）。移除超时整对仅作敏感性检查，可能有选择偏差。原记录含多种线程及 Hash 设置、反复探索的五个开局，没有独立抽样依据。实测不报 Elo 或置信区间。以上只比较两种用时策略，不能用于判断双引擎棋力或离线模型的收益。
+
+仅在独立同设置、预先选定且全部完赛的开局上才能显式使用 evaluate(..., independent=True)。程序检查 settings 及记录中提供的机器标识、引擎、网络和赛制版本是否一致。缺失的环境信息、独立性与预选条件须由调用者核实。按开局对得分的 Hoeffding 双侧 95% 界，半宽 sqrt(ln(40)/(2n))，截到 [0,1]。相对 Elo 采用 400 log10(p/(1-p))，端点无有限值时为 null。模拟 200 对、得分率 75% 得约 +190.85，仅供校验公式。
+
+公开 play.log 的一次有效比较有分歧，界面往返 2.015 秒。review.log 两次有效比较均一致，平均 1.515 秒，另一次缺文件不计分母。两组计时包含加载和界面开销，不能直接比较引擎速度。配对记录未保存双引擎投票，不从着法推断分歧。
+
+### 本轮复核
+
+~~~powershell
+$env:TMP = $env:TEMP = 'F:/Metis/runs'
+E:/Py/python310/python.exe -B -m unittest test_scoring test_scheduling test_dual test_score_cache
+F:/Metis/.venv/Scripts/python.exe -B research/test_resources.py
+F:/Metis/.venv/Scripts/python.exe -B -m unittest discover -s research -p test_experiments.py
+F:/Metis/.venv/Scripts/python.exe -B -m unittest discover -s research -p test_paired_eval.py
+~~~
+
+桌面 19 项，资源 6 项，索引 2 项，统计 6 项通过。S6 隔离测试的实战信号抢占 0.094 秒，限时回收延迟 0.057 秒。另用公开临时记录和无响应子进程验证复盘超时提示及回收。
