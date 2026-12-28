@@ -30,6 +30,21 @@ class RealTests(unittest.TestCase):
             self.assertNotEqual(jobs[0]["fen"], jobs[1]["fen"])
         self.assertEqual(len(ids), 6)
 
+    def test_guarded_runner(self):
+        from arena_jobs import configured, run as play
+        from real import NETWORK
+        case, = configured(dict(pairs=1, base=600, inc=0, limit=400, guard=True, openings=[0]))
+        with patch("arena_jobs.start_engines") as start, patch("arena_jobs.play_pair") as pair:
+            for invalid in (dict(case, threads=13), dict(case, base_ms=600001), dict(case, ponder=True)):
+                with self.assertRaises(ValueError):
+                    play("laptop", invalid)
+            start.assert_not_called()
+            engine = start.return_value["w"]
+            engine.identity, engine.network = "Stockfish 19", NETWORK
+            with patch("arena_jobs.validate"):
+                self.assertTrue(play("laptop", case)["guard"])
+            self.assertTrue(pair.call_args.kwargs["guard"])
+
     def test_pinning(self):
         def claim(name,t):
             return self.q.run("claim",dict(worker=name),t)
@@ -69,5 +84,17 @@ class RealTests(unittest.TestCase):
                     self.assertEqual(status,200)
                     client.return_value.assert_called_once_with("status")
                     self.assertIs(ui.call,client.return_value)
+                ui.arena = True
+                headers = {"Origin": "http://"+ui.host}
+                body = "ip=192.168.1.20&code=1234567890ABCDEF"
+                with patch("arena_worker.Connection") as connect:
+                    connection = connect.return_value
+                    connection.return_value = {"protocol": 2}
+                    self.assertIn("不匹配", request("POST", "/test", headers, body)[1])
+                    connection.close.assert_called_once()
+                    connection.return_value = {"protocol": 3}
+                    self.assertIn("已配对", request("POST", "/test", headers, body)[1])
+                    connect.assert_called_with("192.168.1.20", "1234567890abcdef")
+                    self.assertIs(ui.call, connection)
             finally:
                 ui.shutdown()
