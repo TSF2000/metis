@@ -1,6 +1,6 @@
 # Metis
 
-[简体中文](README.zh-CN.md) · [LAN guide](distributed/README.md) · [GPL-3.0-only](LICENSE)
+[简体中文](README.zh-CN.md) · [Development status (中文)](docs/development-plan.md) · [LAN guide](distributed/README.md) · [GPL-3.0-only](LICENSE)
 
 Play against Stockfish 19 on a Windows desktop, then compare how different thinking times affect its choices. Metis runs locally and has a Chinese-language interface.
 
@@ -30,6 +30,12 @@ python analyze.py --mode daily --threads 2 --hash 64 --seconds 5 e2e4 e7e5
 
 The desktop defaults to 10 threads, 2048 MiB of hash and up to 30 seconds of pondering. Choose **日常** for 6 threads, 1024 MiB and no pondering, or set lower limits in **高级设置**. The most recent game is autosaved in `.local/session.json`. Avoid running two game windows from the same checkout.
 
+### Optional dual-engine play
+
+Enable **双引擎增强实战** under **高级设置**. Stockfish 19 uses the CPU while Lc0 BT4 uses CUDA FP16 and GPU memory. Set `METIS_LC0` and `METIS_BT4` to point to local files. The first move may finish during warm-up. Pausing, disabling the option or closing Play releases Lc0. The setting persists in saves and defaults to off for older saves.
+
+Stockfish never waits for BT4. When the engines disagree and time permits, Stockfish rechecks only the two legal candidates within the remaining window. Native clock searches keep their original time allocation. Short clocks, unavailable files and late or invalid votes leave the decision to Stockfish. Book moves and forced moves bypass comparison. Review grades are independent. One public position confirmed the comparison path. Playing strength remains unmeasured.
+
 ## Save and replay games
 
 Before starting another game, click **保存本局** (save game). Each click adds a separate snapshot to `.local/history.sqlite3`, even mid-game. Resuming after a restart still uses `.local/session.json`. Existing game files are never imported automatically.
@@ -40,9 +46,16 @@ Open **对局历史** (game history) and choose a game, listed newest first. Cli
 
 Click **整局评分** (analyze game), then **下一处失误** (next flagged move) to cycle through both sides’ mistakes. Below the board, compare the recommended move with the move played and a possible reply. Scores are in pawns from the mover’s perspective. Positive values favor the mover. M+1 means mate in one for the mover and M-1 means the opponent can mate on the next move.
 
-- Each search uses a 25,000-node budget. Select a move and click **加深本手** for 250,000 nodes per search. You can stop and resume. Switching games stops the job. Completed scores stay in memory until the viewer closes and are skipped on resume.
+- Each search uses a 25,000-node budget. Select a move and click **加深本手** for 250,000 nodes per search. You can stop and resume. Switching games stops the job. Each completed ply is saved to `.local/review_scores.sqlite3`. Reopening the same game restores scores. **继续评分** fills gaps and keeps deeper results.
+- The cache key covers the starting position, full move list and layouts, engine binary and scoring policy. If the viewer reports **缓存不可用·仅内存**, new scores may only last until the window closes. To reset the cache, close Metis and move that file aside. Scoring rebuilds it without changing history or autosave.
 - Metis searches the original position, then restricts a second search to the played move if it differs. It uses the latest fully scored principal variation. Losses of at least 0.50, 1.00 and 2.00 pawns flag inaccuracies, mistakes and blunders respectively. Missed mates and allowing forced mate are flagged separately. Both sides’ counts include inaccuracies.
 - Review uses a separate local engine with one thread and 64 MiB of hash. Shallow searches can misjudge a move. If the restricted search scores higher, **建议复查** suggests a closer look.
+
+### Optional Lc0 second opinion
+
+Select a move and click **对比本手** to compare first choices before that move, including the preceding move history. Metis uses the current Stockfish 19 grade when available or searches 25,000 nodes separately. Lc0 BT4 targets 128 nodes with CUDA FP16. Disagreement does not affect grades, flags or live play.
+
+The model loads on demand. Changing moves or games or clicking **停止对比** discards pending results. Comparison engines exit after 60 seconds of inactivity or when review closes. Normal scoring remains available without Lc0. Set `METIS_LC0` and `METIS_BT4` to override the local executable and weights paths in [lc0_uci.py](lc0_uci.py).
 
 ## Try the position above
 
@@ -82,7 +95,11 @@ Run a local pair from the first eight plies of [sample.uci](sample.uci) with a n
 python -B -X utf8 arena.py pair.jsonl --seconds 300 --increment 2 --plies 8
 ```
 
-Each prefix length in `--plies 0 4 8` produces two games with colors reversed. These are related starting positions from one game. Each side uses a separate local Stockfish process, one thread, 64 MiB hash and no pondering. Both engines reset before each game. The progressive side keeps its original per-move targets under the same clock. JSONL records settings, openings, moves, elapsed and remaining milliseconds, results and a final native-side W/D/L summary. Timeouts are also counted by losing policy. The default 400-ply limit after the opening (`--max-plies`) marks unfinished games with `*` and excludes them from W/D/L. Short clocks can exhaust progressive budgets quickly, especially at nine seconds per move. Timeout wins alone cannot establish playing strength.
+Each prefix length in `--plies 0 4 8` produces two games with colors reversed. These are related starting positions from one game. Each side uses a separate local Stockfish process with pondering disabled. Each engine defaults to one thread and 64 MiB of hash. Both engines reset before each game. The progressive side keeps its original per-move targets under the same clock. JSONL records settings, openings, moves, elapsed and remaining milliseconds, results and a final native-side W/D/L summary. Timeouts are also counted by losing policy. The default 400-ply limit after the opening (`--max-plies`) marks unfinished games with `*` and excludes them from W/D/L. Short clocks can exhaust progressive budgets quickly, especially at nine seconds per move. Timeout wins alone cannot establish playing strength.
+
+Use `--threads` and `--hash` to set the thread count and hash size in MiB per engine. Optional `--guard` caps the progressive target at 5% of the remaining clock with a 1 ms minimum and reserves time to stop. It defaults to off and cannot guarantee that the engine will finish in time. Keep all three settings unchanged when resuming.
+
+Run `python -B -X utf8 arena.py .local/arena.jsonl --openings` for [five public openings](openings.uci), or supply a file with one UCI line per opening after `--openings`. Each complete pair atomically replaces the checkpoint. Repeat the command with `--resume` to retry an interrupted pair from scratch. Use one writer per file. Resume checks the new format, openings, settings, engine name and default network ID. The final row gives completed pairs and per-policy turn count, total, median and maximum charged milliseconds, including zero for forced moves and the remaining time on a flag. See the [two-worker setup](distributed/README.md).
 
 For one offline acceptance pass, run `python -B -X utf8 stage_check.py`. It runs the root tests and hidden UI check once, then plays both colors from a Sicilian and a Queen’s Gambit Declined at 12+1. Each game stops after six additional plies. It checks colors, clocks and timeouts, prints median and maximum move times and leaves a fresh `.local/stage-*/games.jsonl`. All four games should be unfinished. This checks responsiveness and accounting only. The script exits without scheduling another run.
 

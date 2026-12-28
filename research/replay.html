@@ -1,0 +1,76 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Metis · 逐手回放</title>
+<style>
+*{box-sizing:border-box}body{margin:3vh auto;padding:0 3%;max-width:1190px;background:#f4f5ef;color:#182f32;font:15px/1.65 system-ui;font-variant-numeric:tabular-nums}
+h1{font-size:26px;margin:0}small,footer{color:#486362}nav,header{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}header{justify-content:space-between}
+button,select{font:inherit;background:white;color:inherit;border:1px solid #abc1ba;border-radius:6px;padding:6px 10px;max-width:100%}button{cursor:pointer}button:hover,#play{background:#125e57;color:white}button:disabled{opacity:.4}
+input{flex:1;min-width:100px;accent-color:#125e57}main{display:grid;grid-template-columns: minmax(300px,2fr) minmax(450px,3fr);gap:22px}
+#board{display:grid;grid-template-columns:repeat(8,1fr);border-radius:8px;overflow:hidden;aspect-ratio:1}
+i{display:grid;place-items:center;background:#e5decb;font:normal min(4.6vw,47px)/1 "Segoe UI Symbol";color:#102627}
+.dark{background:#82a69b}.mark{background:#f6c865}.white{color:white;text-shadow:0 1px 3px #102627;-webkit-text-stroke:1px #102627}
+article{background:white;border-radius:10px;padding:14px 18px;margin-bottom:12px}h2{font-size:16px;color:#12645a;margin:0 0 6px}b{color:#91460a}table{width:100%;text-align:right;font-size:14px;border-collapse:collapse}td,th{padding:4px}tr.active{background:#d5eee4}code{display:block;overflow-wrap:anywhere;margin-top:10px}footer{margin-top:12px}
+@media(max-width:830px){main{display:block}#board{max-width:420px}i{font-size:min(10vw,46px)}article{padding:10px;overflow:auto}code{margin-bottom:12px}}
+</style>
+<header><h1>Metis　逐手回放</h1><small>V11　/　公开探索集　·　离线　·　时间单位 ms</small></header>
+<nav><select id="game" aria-label="对局"></select><select id="mode" aria-label="模拟时制"><option value="original">模拟 · 原时制</option><option value="increment">模拟 · 150 + 18</option></select><button id="drop">下一次棋钟降档</button></nav>
+<div id="opening"></div>
+<nav><button id="prev">← 上一手</button><button id="play">播放</button><button id="next">下一手 →</button><input id="bar" type="range" min="0" aria-label="开局后进度"><strong id="count"></strong></nav>
+<main><section><div id="board" aria-label="走前棋盘"></div><small>白方在下 · 黄色为原局起止格 · 左右键逐手查看</small><code id="fen"></code></section>
+<section><article><h2>01　原局实测</h2><div id="actual"></div><small>节点、深度、分档、预算及回退原因均未知</small></article>
+<article><h2>02　V2 同局面补测</h2><div id="search"></div></article>
+<article><h2>03　V5 收益分档与 V6 棋钟模拟</h2><div id="sim"></div></article></section></main>
+<footer>模拟始终沿原局走子，补测着法不改变下一局面。每个采样手入账 20,000 节点，双方独立，按保护前目标扣账。原时制延迟 0，短时制延迟 2。唯一着模拟搜索 0，其他缺样本手按 18 估算。超时未落子不参与模拟。</footer>
+<script type="application/json" id="data">__DATA__</script>
+<script>
+const $=id=>document.getElementById(id), games=JSON.parse($('data').textContent)
+const game=$('game'),mode=$('mode'),bar=$('bar'),tiers=[5000,20000,60000]
+const fmt=x=>x==null?'未知':Number(x.toFixed(3)), pair=a=>a.map(fmt).join(' → ')
+let timer
+games.forEach((g,i)=>game.add(new Option('第 '+(i+1)+' 局　'+g.white+' vs '+g.black+'　'+g.clock.join(' + ')+'　'+g.result,i)))
+function draw(){
+ const g=games[game.value],ts=g.turns,k=+bar.value,t=ts[k],s=t[mode.value],a=s?.action
+ $('opening').textContent='预置开局　'+g.opening
+ $('count').textContent=(k+1)+' / '+ts.length
+ $('prev').disabled=!k
+ $('next').disabled=k===ts.length-1
+ $('fen').textContent=t.fen
+ $('board').replaceChildren()
+ const pieces='kqrbnp',marks=t.move?.match(/../g)||[]
+ let j=0
+ for(const c of t.fen.split(' ')[0].replaceAll('/','').replace(/[1-8]/g,n=>' '.repeat(+n))){
+   const cell=document.createElement('i'),r=Math.floor(j/8),f=j%8,w=c<'a'
+   if(c!==' ')cell.textContent=String.fromCodePoint(9818+pieces.indexOf(c.toLowerCase()))
+   cell.className=[(r+f)%2?'dark':'',w?'white':'',marks.includes('abcdefgh'[f]+(8-r))?'mark':''].join(' ')
+   $('board').append(cell);j++
+ }
+ $('actual').textContent=(t.side?'黑':'白')+'方 '+(t.move||'超时未落子')+'　耗时 '+t.ms+'　｜　'+['白','黑'].map((x,i)=>x+' '+pair([t.before[i],t.after[i]])).join('　')
+ $('search').innerHTML=t.picks?'<table><tr><th>目标</th><th>着法</th><th>节点</th><th>耗时</th><th>深度</th><th>评审深度</th></tr>'+t.picks.map((p,i)=>'<tr class="'+(i===a?'active':'')+'">'+[tiers[i],p.move,p.nodes,fmt(p.ms),p.depth,p.judge].map(v=>'<td>'+(v??'未知')+'</td>').join('')+'</tr>').join('')+'</table><small>绿色为模拟选档。评审另用 180,000 节点。</small>':'着法、节点、耗时和深度未知'
+ let msg='超时未落子，模拟未知'
+ if(s){
+   msg='本方余时 '+pair(s.left)+'　含延迟耗时 '+fmt(s.cost)+'<br>'
+   if(a==null)msg+=(t.forced?'唯一合法着':'缺少样本')+' · 分档、预算和回退未知'
+   else{
+     const d=t.target,down=a<d
+     msg+='目标 '+tiers[d]+' → '+tiers[a]+'　'+t.why+'<br>虚拟余额 '+pair(t.balance)+' 节点<br>'
+     msg+='<small>升档收益 '+t.high[0]+' '+(t.high[0]>t.high[1]?'＞':'≤')+' '+t.high[1]+'<br>降档损失 '+t.low[0]+' '+(t.low[0]<t.low[1]?'＜':'≥')+' '+t.low[1]+'</small><br>'
+     msg+='<b>'+(down?'棋钟降档':'未降档')+'</b>　目标预计 '+fmt(tiers[d]/s.rate)+'　可用 '+fmt(s.limit)+'　选档预计 '+fmt(tiers[a]/s.rate)
+     if(tiers[a]/s.rate>s.limit)msg+='（最低档仍超预算）'
+   }
+ }
+ $('sim').innerHTML=msg
+ $('drop').disabled=!ts.some((x,i)=>i>k&&x[mode.value]?.action<x.target)
+}
+function stop(){clearInterval(timer);timer=null;$('play').textContent='播放'}
+function jump(i){bar.value=i;draw();if($('next').disabled)stop()}
+function reset(){stop();bar.max=games[game.value].turns.length-1;jump(0)}
+game.onchange=reset
+mode.onchange=bar.oninput=()=>{stop();draw()}
+$('prev').onclick=()=>{stop();jump(+bar.value-1)}
+$('next').onclick=()=>{stop();jump(+bar.value+1)}
+$('drop').onclick=()=>{stop();jump(games[game.value].turns.findIndex((x,i)=>i>+bar.value&&x[mode.value]?.action<x.target))}
+$('play').onclick=()=>{if(timer)return stop();if($('next').disabled)jump(0);$('play').textContent='暂停';timer=setInterval(()=>jump(+bar.value+1),900)}
+document.onkeydown=e=>{if(!['INPUT','SELECT'].includes(e.target.tagName)&&['ArrowLeft','ArrowRight'].includes(e.key))$(e.key==='ArrowLeft'?'prev':'next').click()}
+reset()
+</script></html>
